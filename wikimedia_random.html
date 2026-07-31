@@ -49,6 +49,16 @@
   <figure id="image-container"></figure>
 
   <script>
+
+    /* ISSUES
+      - Loads nonrenderable file types such as audio. 
+          Error: File is not a renderable image (audio/wav).
+          at fetchImageInfo
+          at async HTMLButtonElement.loadRandomImage
+      - Files with russian metadata take long to render and don't throw an error. I'm assuming this goes for most foreign languages
+      - 
+    /*
+
     /**
      * Wikimedia Commons Random Image Viewer
      * Uses the MediaWiki Action API:
@@ -177,7 +187,7 @@
       if (!info) return null;
 
       // Accept only common renderable image MIME types
-      const RENDERABLE = ['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/svg+xml'];
+      const RENDERABLE = ['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/svg+xml', 'image/tiff'];
       if (!RENDERABLE.includes(info.mime)) {
         throw new Error(`File is not a renderable image (${info.mime}). Click again for another.`);
       }
@@ -237,3 +247,5 @@
   </script>
 </body>
 </html>
+
+
