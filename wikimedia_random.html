@@ -62,7 +62,7 @@
      *   https://www.mediawiki.org/wiki/API:Etiquette
      */
 
-    const USER_AGENT = 'WikimediaRandomImageViewer/1.0 (educational demo; https://github.com/example/wikimedia-random-image)';
+    const USER_AGENT = 'WikimediaRandomImageViewer/1.0 (student project; tf563@drexel.edu)';
     const API_BASE   = 'https://commons.wikimedia.org/w/api.php';
     const INFO_BASE  = 'https://commons.wikimedia.org/wiki/';
 
@@ -121,7 +121,7 @@
      * API docs: https://www.mediawiki.org/wiki/API:Random
      */
     async function fetchRandomTitle() {
-      const params = new URLSearchParams({
+      const params = new URLSearchParams({      // JSON API Query parameters
         action:      'query',
         list:        'random',
         rnnamespace: '6',      // File namespace
@@ -130,17 +130,17 @@
         origin:      '*',      // required for CORS from browsers
       });
 
-      const url = `${API_BASE}?${params}`;
+      const url = `${API_BASE}?${params}`;     // Appends query paramaters to API url
 
       const resp = await fetch(url, {
         headers: { 'Api-User-Agent': USER_AGENT }
       });
 
-      if (!resp.ok) throw new Error(`Random API HTTP ${resp.status}`);
+      if (!resp.ok) throw new Error(`Random API HTTP ${resp.status}`);    // error message for blocked API request
 
       const data = await resp.json();
       const pages = data?.query?.random;
-      if (!pages?.length) throw new Error('No random page returned by API.');
+      if (!pages?.length) throw new Error('No random page returned by API.');     // error message for failure to grab random page
 
       return pages[0].title; // e.g. "File:Pacha Ibiza Balloon 1.jpg"
     }
@@ -200,7 +200,7 @@
         return tmp.textContent || tmp.innerText || '';
       };
 
-      const img = document.createElement('img');
+      const img = document.createElement('img');      // creates element from image url source
       img.src = src;
       img.alt = title;
       img.onerror = () => {
@@ -217,7 +217,7 @@
 
       caption.appendChild(link);
 
-      const meta = [];
+      const meta = [];      // creates an array containing the cleaned image metadata
       if (author)  meta.push(`Author: ${clean(author)}`);
       if (license) meta.push(`License: ${license}`);
       if (meta.length) {
