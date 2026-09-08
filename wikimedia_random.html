@@ -17,6 +17,17 @@
       font-size: 1rem;
       cursor: pointer;
     }
+
+    /* Added only to place the dropdowns under the button */
+    #category-container {
+      margin-top: 10px;
+    }
+
+    #category-container select {
+      margin: 4px;
+      padding: 6px;
+    }
+
     #status {
       margin: 12px 0;
       min-height: 1.2em;
@@ -44,208 +55,322 @@
 </head>
 <body>
   <h1>Wikimedia Commons Random Image</h1>
+
   <button id="btn">Click me</button>
+
+  <!-- Category selector -->
+  <div id="category-container">
+    <select id="category">
+      <option value="Animals">Animals</option>
+      <option value="Objects">Objects</option>
+    </select>
+
+    <select id="subcategory"></select>
+  </div>
+
   <div id="status"></div>
   <figure id="image-container"></figure>
 
   <script>
 
-    /* ISSUES
-      - Loads nonrenderable file types such as audio. 
-          Error: File is not a renderable image (audio/wav).
-          at fetchImageInfo
-          at async HTMLButtonElement.loadRandomImage
-      - Files with russian metadata take long to render and don't throw an error. I'm assuming this goes for most foreign languages
-      - 
-    /*
+const USER_AGENT = 'WikimediaRandomImageViewer/1.0 (student project; tf563@drexel.edu)';
+const API_BASE   = 'https://commons.wikimedia.org/w/api.php';
+const INFO_BASE  = 'https://commons.wikimedia.org/wiki/';
 
-    /**
-     * Wikimedia Commons Random Image Viewer
-     * Uses the MediaWiki Action API:
-     *   https://commons.wikimedia.org/w/api.php
-     *
-     * Rate limiting: enforces a minimum 1-second gap between requests
-     * (well within Wikimedia's guideline of ≤200 req/s for bots,
-     * and polite for a user-facing app).
-     *
-     * User-Agent: set per Wikimedia API etiquette guidelines
-     *   https://www.mediawiki.org/wiki/API:Etiquette
-     */
+let lastRequestTime = 0;
+const MIN_INTERVAL  = 1000;
 
-    const USER_AGENT = 'WikimediaRandomImageViewer/1.0 (student project; tf563@drexel.edu)';
-    const API_BASE   = 'https://commons.wikimedia.org/w/api.php';
-    const INFO_BASE  = 'https://commons.wikimedia.org/wiki/';
+// ← FIX 1: cap how many 500-item pages we fetch per category level.
+// 3 pages = up to 1,500 members considered at each level of the walk,
+// vs. 500 before. Raise it for better randomness; lower it to reduce API calls.
+const MAX_PAGES_PER_CATEGORY = 3;
 
-    let lastRequestTime = 0;  // epoch ms of last API call
-    const MIN_INTERVAL  = 1000; // ms — polite rate limit
+// ← FIX 2: track the AbortController for the current in-flight request chain.
+let currentController = null;
 
-    const btn       = document.getElementById('btn');
-    const status    = document.getElementById('status');
-    const container = document.getElementById('image-container');
+const btn         = document.getElementById('btn');
+const status      = document.getElementById('status');
+const container   = document.getElementById('image-container');
+const category    = document.getElementById('category');
+const subcategory = document.getElementById('subcategory');
 
-    btn.addEventListener('click', loadRandomImage);
+const subcategories = {
+  Animals: [
+    ['Birds',    'Birds'],
+    ['Reptiles', 'Reptiles'],
+    ['Mammals',  'Mammals'],
+  ],
+  Objects: [
+    ['Places',   'Places'],
+    ['Vehicles', 'Vehicles'],
+  ],
+};
 
-    async function loadRandomImage() {
-      // Enforce rate limit
-      const now = Date.now();
-      const elapsed = now - lastRequestTime;
-      if (elapsed < MIN_INTERVAL) {
-        const wait = MIN_INTERVAL - elapsed;
-        setStatus(`Please wait ${(wait / 1000).toFixed(1)}s before fetching again…`);
-        return;
-      }
+function updateSubcategories() {
+  subcategory.innerHTML = '';
+  subcategories[category.value].forEach(([value, text]) => {
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = text;
+    subcategory.appendChild(option);
+  });
+}
 
-      btn.disabled = true;
-      container.innerHTML = '';
-      setStatus('Fetching a random file…');
+category.addEventListener('change', updateSubcategories);
+updateSubcategories();
 
-      try {
-        lastRequestTime = Date.now();
+btn.addEventListener('click', loadRandomImage);
 
-        // Step 1 — pick a random file page from Commons (namespace 6 = File)
-        const randomTitle = await fetchRandomTitle();
+async function loadRandomImage() {
+  // ← FIX 2: abort any in-flight request chain from a previous click,
+  // then arm a fresh controller for this click.
+  if (currentController) {
+    currentController.abort();
+  }
+  currentController = new AbortController();
+  const { signal } = currentController;
 
-        setStatus(`Found: ${randomTitle} — loading image…`);
+  const now     = Date.now();
+  const elapsed = now - lastRequestTime;
+  if (elapsed < MIN_INTERVAL) {
+    const wait = MIN_INTERVAL - elapsed;
+    setStatus(`Please wait ${(wait / 1000).toFixed(1)}s before fetching again…`);
+    return;
+  }
 
-        // Step 2 — resolve the actual image URL via imageinfo
-        const imageInfo = await fetchImageInfo(randomTitle);
+  btn.disabled = true;
+  container.innerHTML = '';
+  setStatus('Finding a random image…');
 
-        if (!imageInfo) {
-          setStatus('Could not retrieve image info. Try again.');
-          btn.disabled = false;
-          return;
-        }
+  try {
+    lastRequestTime = Date.now();
 
-        renderImage(imageInfo, randomTitle);
-        setStatus('');
-      } catch (err) {
-        setStatus(`Error: ${err.message}`);
-        console.error(err);
-      } finally {
-        btn.disabled = false;
-      }
+    // ← FIX 2: signal is threaded into every async call below.
+    const randomTitle = await fetchRandomTitle(signal);
+    setStatus(`Found: ${randomTitle} — loading image…`);
+
+    const imageInfo = await fetchImageInfo(randomTitle, signal);
+    if (!imageInfo) {
+      setStatus('Could not retrieve image info. Try again.');
+      return;
     }
 
-    /**
-     * Step 1: query list=random for one random File page.
-     * API docs: https://www.mediawiki.org/wiki/API:Random
-     */
-    async function fetchRandomTitle() {
-      const params = new URLSearchParams({      // JSON API Query parameters
-        action:      'query',
-        list:        'random',
-        rnnamespace: '6',      // File namespace
-        rnlimit:     '1',
-        format:      'json',
-        origin:      '*',      // required for CORS from browsers
-      });
+    renderImage(imageInfo, randomTitle);
+    setStatus('');
 
-      const url = `${API_BASE}?${params}`;     // Appends query paramaters to API url
+  } catch (err) {
+    // ← FIX 2: when the user clicks again mid-flight, the prior chain throws
+    // AbortError. Drop it silently — the new click will render its own result.
+    if (err.name === 'AbortError') return;
 
-      const resp = await fetch(url, {
-        headers: { 'Api-User-Agent': USER_AGENT }
-      });
+    setStatus(`Error: ${err.message}`);
+    console.error(err);
 
-      if (!resp.ok) throw new Error(`Random API HTTP ${resp.status}`);    // error message for blocked API request
+  } finally {
+    btn.disabled = false;
+  }
+}
 
-      const data = await resp.json();
-      const pages = data?.query?.random;
-      if (!pages?.length) throw new Error('No random page returned by API.');     // error message for failure to grab random page
+// ← FIX 2: signal added so the walk can be cancelled mid-depth.
+async function fetchRandomTitle(signal) {
+  let currentCategory = `Category:${subcategory.value}`;
+  const MAX_DEPTH = 3;
 
-      return pages[0].title; // e.g. "File:Pacha Ibiza Balloon 1.jpg"
+  for (let depth = 0; depth <= MAX_DEPTH; depth++) {
+
+    // ← FIX 2: pass signal through.
+    const members = await fetchCategoryMembers(currentCategory, signal);
+
+    const files   = members.filter(m => m.type === 'file');
+    const subcats = members.filter(m => m.type === 'subcat');
+
+    if (files.length > 0) {
+      const choices     = [...files, ...subcats];
+      const randomChoice = choices[Math.floor(Math.random() * choices.length)];
+
+      if (randomChoice.type === 'file') return randomChoice.title;
+      currentCategory = randomChoice.title;
+
+    } else if (subcats.length > 0) {
+      currentCategory = subcats[Math.floor(Math.random() * subcats.length)].title;
+
+    } else {
+      break;
+    }
+  }
+
+  throw new Error('Could not find an image in this category. Try again.');
+}
+
+// ← FIX 2: signal added so a pending retry sleep can be cancelled immediately.
+async function handleRateLimit(resp, signal) {
+  if (resp.status !== 429) return;
+
+  const retryAfter = parseInt(resp.headers.get('Retry-After')) || 5;
+  setStatus(`Rate limit reached. Retrying in ${retryAfter}s…`);
+
+  await new Promise((resolve, reject) => {
+    const timeout = setTimeout(resolve, retryAfter * 1000);
+
+    // ← FIX 2: if the signal fires during the sleep, cancel the timer and
+    // propagate an AbortError so the caller chain unwinds immediately.
+    signal?.addEventListener('abort', () => {
+      clearTimeout(timeout);
+      reject(new DOMException('Aborted', 'AbortError'));
+    }, { once: true });
+  });
+}
+
+// ← FIX 1 + 2: paginate through cmcontinue tokens up to MAX_PAGES_PER_CATEGORY,
+// and accept a signal so in-flight fetches can be cancelled.
+async function fetchCategoryMembers(categoryTitle, signal) {
+  let allMembers    = [];
+  let continueToken = null;
+  let pageCount     = 0;
+
+  do {
+    const params = new URLSearchParams({
+      action:  'query',
+      list:    'categorymembers',
+      cmtitle: categoryTitle,
+      cmtype:  'file|subcat',
+      cmprop:  'ids|title|type',  // ← add this line
+      cmlimit: '500',
+      format:  'json',
+      origin:  '*',
+});
+
+    // ← FIX 1: pass the continuation token from the previous page, if any.
+    if (continueToken) {
+      params.set('cmcontinue', continueToken);
     }
 
-    /**
-     * Step 2: query prop=imageinfo for the file URL and metadata.
-     * API docs: https://www.mediawiki.org/wiki/API:Imageinfo
-     */
-    async function fetchImageInfo(title) {
-      const params = new URLSearchParams({
-        action:    'query',
-        titles:    title,
-        prop:      'imageinfo',
-        iiprop:    'url|extmetadata|mime',
-        iiurlwidth:'800',      // request a scaled thumbnail ≤ 800 px wide
-        format:    'json',
-        origin:    '*',
-      });
+    const resp = await fetch(`${API_BASE}?${params}`, {
+      headers: { 'Api-User-Agent': USER_AGENT },
+      signal,                               // ← FIX 2
+    });
 
-      const url = `${API_BASE}?${params}`;
-
-      const resp = await fetch(url, {
-        headers: { 'Api-User-Agent': USER_AGENT }
-      });
-
-      if (!resp.ok) throw new Error(`Imageinfo API HTTP ${resp.status}`);
-
-      const data = await resp.json();
-      const pages = data?.query?.pages;
-      if (!pages) return null;
-
-      const page = Object.values(pages)[0];
-      const info = page?.imageinfo?.[0];
-      if (!info) return null;
-
-      // Accept only common renderable image MIME types
-      const RENDERABLE = ['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/svg+xml', 'image/tiff'];
-      if (!RENDERABLE.includes(info.mime)) {
-        throw new Error(`File is not a renderable image (${info.mime}). Click again for another.`);
-      }
-
-      return {
-        src:         info.thumburl || info.url,
-        pageUrl:     info.descriptionurl,
-        title:       title.replace('File:', ''),
-        description: info.extmetadata?.ImageDescription?.value || '',
-        author:      info.extmetadata?.Artist?.value || '',
-        license:     info.extmetadata?.LicenseShortName?.value || '',
-      };
+    if (resp.status === 429) {
+      await handleRateLimit(resp, signal);  // ← FIX 2
+      continue;                             // retry the same page
     }
 
-    function renderImage({ src, pageUrl, title, description, author, license }, rawTitle) {
-      // Strip any HTML tags from metadata fields returned by the API
-      const clean = html => {
-        const tmp = document.createElement('div');
-        tmp.innerHTML = html;
-        return tmp.textContent || tmp.innerText || '';
-      };
+    if (!resp.ok) throw new Error(`Category API HTTP ${resp.status}`);
 
-      const img = document.createElement('img');      // creates element from image url source
-      img.src = src;
-      img.alt = title;
-      img.onerror = () => {
-        container.innerHTML = '<p>Image failed to load. Try again.</p>';
-      };
+    const data = await resp.json();
+    console.log('API raw response:', data);
 
-      const caption = document.createElement('figcaption');
+    allMembers    = allMembers.concat(data?.query?.categorymembers ?? []);
+    // ← FIX 1: grab the continuation token the API returns when more pages exist.
+    continueToken = data?.continue?.cmcontinue ?? null;
+    pageCount++;
 
-      const link = document.createElement('a');
-      link.href   = pageUrl;
-      link.target = '_blank';
-      link.rel    = 'noopener noreferrer';
-      link.textContent = title;
+  // ← FIX 1: keep fetching until there are no more pages OR we hit the cap.
+  } while (continueToken && pageCount < MAX_PAGES_PER_CATEGORY);
 
-      caption.appendChild(link);
+  return allMembers;
+}
 
-      const meta = [];      // creates an array containing the cleaned image metadata
-      if (author)  meta.push(`Author: ${clean(author)}`);
-      if (license) meta.push(`License: ${license}`);
-      if (meta.length) {
-        const small = document.createElement('small');
-        small.style.display = 'block';
-        small.textContent = meta.join(' · ');
-        caption.appendChild(small);
-      }
+// ← FIX 2: signal added so fetch + any rate-limit sleep can be cancelled.
+async function fetchImageInfo(title, signal) {
+  const params = new URLSearchParams({
+    action:     'query',
+    titles:     title,
+    prop:       'imageinfo',
+    iiprop:     'url|extmetadata|mime',
+    iiurlwidth: '800',
+    format:     'json',
+    origin:     '*',
+  });
 
-      container.appendChild(img);
-      container.appendChild(caption);
-    }
+  const resp = await fetch(`${API_BASE}?${params}`, {
+    headers: { 'Api-User-Agent': USER_AGENT },
+    signal,                                    // ← FIX 2
+  });
 
-    function setStatus(msg) {
-      status.textContent = msg;
-    }
+  if (resp.status === 429) {
+    await handleRateLimit(resp, signal);       // ← FIX 2
+    return fetchImageInfo(title, signal);
+  }
+
+  if (!resp.ok) throw new Error(`Imageinfo API HTTP ${resp.status}`);
+
+  const data  = await resp.json();
+  const pages = data?.query?.pages;
+  if (!pages) return null;
+
+  const page = Object.values(pages)[0];
+  const info = page?.imageinfo?.[0];
+  if (!info) return null;
+
+  const RENDERABLE = [
+    'image/jpeg',
+    'image/png',
+    'image/gif',
+    'image/webp',
+    'image/svg+xml',
+    // note: image/tiff intentionally removed — browsers can't render it natively
+  ];
+
+  if (!RENDERABLE.includes(info.mime)) {
+    throw new Error(
+      `File is not a renderable image (${info.mime}). Click again for another.`
+    );
+  }
+
+  return {
+    src:         info.thumburl || info.url,
+    pageUrl:     info.descriptionurl,
+    title:       title.replace('File:', ''),
+    description: info.extmetadata?.ImageDescription?.value || '',
+    author:      info.extmetadata?.Artist?.value || '',
+    license:     info.extmetadata?.LicenseShortName?.value || '',
+  };
+}
+
+// renderImage and setStatus are unchanged from the original.
+function renderImage({ src, pageUrl, title, description, author, license }) {
+  const clean = html => {
+    const tmp = document.createElement('div');
+    tmp.innerHTML = html;
+    return tmp.textContent || tmp.innerText || '';
+  };
+
+  const img = document.createElement('img');
+  img.src = src;
+  img.alt = title;
+  img.onerror = () => {
+    container.innerHTML = '<p>Image failed to load. Try again.</p>';
+  };
+
+  const caption = document.createElement('figcaption');
+
+  const link = document.createElement('a');
+  link.href   = pageUrl;
+  link.target = '_blank';
+  link.rel    = 'noopener noreferrer';
+  link.textContent = title;
+  caption.appendChild(link);
+
+  const meta = [];
+  if (author)  meta.push(`Author: ${clean(author)}`);
+  if (license) meta.push(`License: ${license}`);
+
+  if (meta.length) {
+    const small = document.createElement('small');
+    small.style.display = 'block';
+    small.textContent = meta.join(' · ');
+    caption.appendChild(small);
+  }
+
+  container.appendChild(img);
+  container.appendChild(caption);
+}
+
+function setStatus(msg) {
+  status.textContent = msg;
+}
+
   </script>
 </body>
 </html>
-
-
