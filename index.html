@@ -1,0 +1,565 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Wikimedia Random Image</title>
+  <style>
+    body {
+      font-family: sans-serif;
+      max-width: 800px;
+      margin: 40px auto;
+      padding: 0 16px;
+      text-align: center;
+    }
+    #btn {
+      padding: 10px 24px;
+      font-size: 1rem;
+      cursor: pointer;
+    }
+
+    /* Added only to place the dropdowns under the button */
+    #category-container {
+      margin-top: 10px;
+    }
+
+    #category-container select {
+      margin: 4px;
+      padding: 6px;
+    }
+
+    #status {
+      margin: 12px 0;
+      min-height: 1.2em;
+      color: #555;
+      font-size: 0.9rem;
+    }
+    #image-container {
+      margin-top: 16px;
+    }
+    #image-container img {
+      max-width: 100%;
+      max-height: 70vh;
+      display: block;
+      margin: 0 auto;
+    }
+    #image-container figcaption {
+      margin-top: 8px;
+      font-size: 0.85rem;
+      color: #444;
+    }
+    #image-container a {
+      color: #0645ad;
+    }
+  </style>
+</head>
+<body>
+  <h1>Wikimedia Commons Random Image</h1>
+
+  <button id="btn">Click me</button>
+
+  <!-- Category selector -->
+  <div id="category-container">
+    <select id="category">
+      <option value="Animals">Animals</option>
+      <option value="Objects">Objects</option>
+    </select>
+
+    <select id="subcategory"></select>
+  </div>
+
+  <div id="status"></div>
+  <figure id="image-container"></figure>
+
+  <!-- type="module" is required for the banlist.js import below -->
+  <script type="module">
+
+import { GLOBAL_BANNED_KEYWORDS, CATEGORY_BANNED_KEYWORDS } from './banlist.js';
+
+const USER_AGENT = 'WikimediaRandomImageViewer/1.0 (student project; tf563@drexel.edu)';
+const API_BASE   = 'https://commons.wikimedia.org/w/api.php';
+
+let lastRequestTime = 0;
+const MIN_INTERVAL  = 1000;
+
+// cap how many 500-item pages we fetch per category level.
+// 3 pages = up to 1,500 members considered at each level of the walk.
+const MAX_PAGES_PER_CATEGORY = 3;
+
+// How many times findAndRenderImage will silently retry after a ban-list
+// hit or non-renderable MIME type before surfacing an error to the user.
+const MAX_FILTER_RETRIES = 5;
+
+// track the AbortController for the current in-flight request chain.
+let currentController = null;
+
+// Titles already shown this session, so we can avoid repeats.
+const shownTitles = new Set();
+
+const btn         = document.getElementById('btn');
+const status      = document.getElementById('status');
+const container   = document.getElementById('image-container');
+const category    = document.getElementById('category');
+const subcategory = document.getElementById('subcategory');
+
+const subcategories = {
+  Animals: [
+    ['Birds',    'Birds'],
+    ['Reptilia', 'Reptilia'],
+    ['Mammals',  'Mammals'],
+    ['Fish',     'Fish'],
+  ],
+  Objects: [
+    ['Places',   'Places'],
+    ['Vehicles', 'Vehicles'],
+  ],
+};
+
+function updateSubcategories() {
+  subcategory.innerHTML = '';
+  subcategories[category.value].forEach(([value, text]) => {
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = text;
+    subcategory.appendChild(option);
+  });
+}
+
+category.addEventListener('change', updateSubcategories);
+updateSubcategories();
+
+btn.addEventListener('click', loadRandomImage);
+
+// ─── Ban-list helpers ──────────────────────────────────────────────────────
+
+/**
+ * Returns the keywords from CATEGORY_BANNED_KEYWORDS whose keys are found
+ * as case-insensitive substrings of `categoryName`.
+ *
+ * Example: 'Birds of Europe' contains 'Birds', so the Birds keyword list
+ * is returned (along with any other matching keys).
+ */
+function getKeywordsForCategory(categoryName) {
+  const name     = categoryName.replace(/^Category:/i, '').toLowerCase();
+  const keywords = [];
+  for (const [key, kws] of Object.entries(CATEGORY_BANNED_KEYWORDS)) {
+    if (name.includes(key.toLowerCase())) {
+      keywords.push(...kws);
+    }
+  }
+  return keywords;
+}
+
+/**
+ * Returns true if `text` contains any keyword from GLOBAL_BANNED_KEYWORDS
+ * OR from `activeBanKeywords` (an Array or Set). Case-insensitive.
+ *
+ * Used for both category/file-name filtering during the walk and for the
+ * final metadata check before rendering.
+ */
+function isItemBanned(text, activeBanKeywords) {
+  const lower = text.toLowerCase();
+
+  if (GLOBAL_BANNED_KEYWORDS.some(kw => lower.includes(kw.toLowerCase()))) {
+    return true;
+  }
+
+  for (const kw of activeBanKeywords) {
+    if (lower.includes(kw.toLowerCase())) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Strips HTML markup from a string. Used before checking metadata fields
+ * that may contain HTML (e.g. ImageDescription).
+ */
+function stripHtml(html) {
+  const tmp = document.createElement('div');
+  tmp.innerHTML = html;
+  return tmp.textContent || tmp.innerText || '';
+}
+
+/**
+ * Checks the final selected image's metadata against the global ban list
+ * AND the keywords accumulated during the category walk.
+ *
+ * Fields checked (all stripped of HTML):
+ *   • File title
+ *   • ImageDescription  — human-readable description
+ *   • Categories        — pipe-separated list of all Wikimedia categories
+ *                         the file belongs to (catches images that slipped
+ *                         through category-name filtering)
+ *   • ObjectName        — structured title field
+ *
+ * Returns true if the image should be rejected.
+ */
+function isMetadataBanned(imageInfo, title, activeBanKeywords) {
+  const combined = [
+    title,
+    stripHtml(imageInfo.extmetadata?.ImageDescription?.value ?? ''),
+    stripHtml(imageInfo.extmetadata?.Categories?.value       ?? ''),
+    stripHtml(imageInfo.extmetadata?.ObjectName?.value       ?? ''),
+  ].join(' ');
+
+  return isItemBanned(combined, activeBanKeywords);
+}
+
+// ─── Main flow ────────────────────────────────────────────────────────────
+
+async function loadRandomImage() {
+  // Abort any in-flight request chain from a previous click,
+  // then arm a fresh controller for this click.
+  if (currentController) {
+    currentController.abort();
+  }
+  currentController = new AbortController();
+  const { signal } = currentController;
+
+  const now     = Date.now();
+  const elapsed = now - lastRequestTime;
+  if (elapsed < MIN_INTERVAL) {
+    const wait = MIN_INTERVAL - elapsed;
+    setStatus(`Please wait ${(wait / 1000).toFixed(1)}s before fetching again…`);
+    return;
+  }
+
+  btn.disabled = true;
+  container.innerHTML = '';
+  setStatus('Finding a random image…');
+
+  try {
+    lastRequestTime = Date.now();
+    await findAndRenderImage(signal, 0);
+  } catch (err) {
+    // When the user clicks again mid-flight, the prior chain throws
+    // AbortError. Drop it silently — the new click will render its own result.
+    if (err.name === 'AbortError') return;
+    setStatus(`Error: ${err.message}`);
+    console.error(err);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+/**
+ * Attempts to find and render one suitable (non-banned) image.
+ *
+ * If the chosen image is rejected — by the ban lists during the walk,
+ * by a non-renderable MIME type, or by the final metadata check — the
+ * function retries automatically up to MAX_FILTER_RETRIES times before
+ * surfacing an error to the user. Each retry is a completely fresh walk,
+ * so the retry overhead is at most one extra fetchRandomTitle call rather
+ * than any additional category-member fetches.
+ */
+async function findAndRenderImage(signal, attempt) {
+  if (attempt > MAX_FILTER_RETRIES) {
+    throw new Error('Could not find a suitable image after several tries. Please try again.');
+  }
+
+  // fetchRandomTitle now returns both the chosen title and the set of
+  // category-specific keywords that were active during the walk.
+  // We keep activeBanKeywords so we can reuse them in the metadata check.
+  const { title: randomTitle, activeBanKeywords } = await fetchRandomTitle(signal);
+  setStatus(`Found: ${randomTitle} — checking…`);
+
+  let imageInfo;
+  try {
+    imageInfo = await fetchImageInfo(randomTitle, signal);
+  } catch (err) {
+    if (err.name === 'AbortError') throw err;
+    // Non-renderable MIME type or other recoverable per-file error — skip
+    // and retry so the user doesn't have to click again.
+    console.log(`Skipping "${randomTitle}": ${err.message}`);
+    setStatus(`Skipping non-image file, trying another… (${attempt + 1}/${MAX_FILTER_RETRIES + 1})`);
+    return findAndRenderImage(signal, attempt + 1);
+  }
+
+  if (!imageInfo) {
+    setStatus(`No image info found, trying another… (${attempt + 1}/${MAX_FILTER_RETRIES + 1})`);
+    return findAndRenderImage(signal, attempt + 1);
+  }
+
+  // Final ban check: inspect the image's own metadata (description, the
+  // Wikimedia categories it belongs to, object name) before rendering.
+  // This catches problematic images that slipped through category-name
+  // filtering (e.g. a file whose title looks innocent but whose Categories
+  // field reveals it belongs to "Roadkill" or "Dead animals").
+  if (isMetadataBanned(imageInfo, randomTitle, activeBanKeywords)) {
+    console.log(`Metadata ban: skipping "${randomTitle}"`);
+    setStatus(`Image filtered by content policy, trying another… (${attempt + 1}/${MAX_FILTER_RETRIES + 1})`);
+    return findAndRenderImage(signal, attempt + 1);
+  }
+
+  // All checks passed — mark as shown and render.
+  shownTitles.add(randomTitle);
+  renderImage(imageInfo, randomTitle);
+  setStatus('');
+}
+
+// ─── Category walk ────────────────────────────────────────────────────────
+
+// How strongly deeper files are favored over shallow ones.
+// Weight per file = (depth + 1) ^ DEPTH_WEIGHT_POWER.
+const DEPTH_WEIGHT_POWER = 2;
+
+/**
+ * Performs the random category walk and returns:
+ *   { title, activeBanKeywords }
+ *
+ * Ban filtering is applied at every step of the walk:
+ *   • File names are checked against global + active keywords before being
+ *     added to the pool.
+ *   • Subcategory names are checked before they are eligible for descent.
+ *
+ * Active keywords start with those triggered by the user's current dropdown
+ * selection and accumulate as new (matching) subcategories are entered.
+ * This means a category like 'Mammals' adds its own keyword list on top of
+ * the 'Animals' list that was already active from the parent level.
+ */
+async function fetchRandomTitle(signal) {
+  let currentCategory = `Category:${subcategory.value}`;
+  const MAX_DEPTH     = 4;
+  const filePool      = [];
+
+  // Pre-seed active ban keywords from the user's current dropdown selection
+  // so that top-level and sub-level rules are enforced from the very first
+  // fetchCategoryMembers call, before any further descent occurs.
+  const activeBanKeywords = new Set();
+  getKeywordsForCategory(category.value).forEach(kw    => activeBanKeywords.add(kw));
+  getKeywordsForCategory(subcategory.value).forEach(kw => activeBanKeywords.add(kw));
+
+  for (let depth = 0; depth <= MAX_DEPTH; depth++) {
+    const members = await fetchCategoryMembers(currentCategory, signal);
+
+    // Filter files: skip any whose name contains a banned keyword.
+    const files = members.filter(m =>
+      m.type === 'file' && !isItemBanned(m.title, activeBanKeywords)
+    );
+
+    // Filter subcats: skip any whose name contains a banned keyword.
+    // This prunes entire subtrees (e.g. "Category:Birds named after scientists")
+    // rather than just individual files, which is the core of the category-
+    // pruning strategy.
+    const subcats = members.filter(m =>
+      m.type === 'subcat' && !isItemBanned(m.title, activeBanKeywords)
+    );
+
+    // Every non-banned file at this depth is eligible for selection.
+    for (const f of files) {
+      filePool.push({ title: f.title, depth });
+    }
+
+    // No (non-banned) subcategories left — this is effectively a leaf.
+    if (subcats.length === 0) break;
+
+    // Pick a random (non-banned) subcategory to descend into.
+    const chosen = subcats[Math.floor(Math.random() * subcats.length)];
+
+    // Accumulate ban keywords from the chosen subcategory BEFORE descending
+    // so they apply to everything encountered from this depth onward.
+    getKeywordsForCategory(chosen.title).forEach(kw => activeBanKeywords.add(kw));
+
+    currentCategory = chosen.title;
+  }
+
+  if (filePool.length === 0) {
+    throw new Error('Could not find an image in this category. Try again.');
+  }
+
+  // Prefer files not already shown this session. Fall back to the full pool
+  // if every file in this walk has been shown rather than erroring out.
+  const unseenPool = filePool.filter(f => !shownTitles.has(f.title));
+  const pool       = unseenPool.length > 0 ? unseenPool : filePool;
+
+  return {
+    title:             weightedRandomFile(pool),
+    // Convert Set → Array so it can be passed freely between functions.
+    activeBanKeywords: [...activeBanKeywords],
+  };
+}
+
+function weightedRandomFile(pool) {
+  const weights     = pool.map(({ depth }) => Math.pow(depth + 1, DEPTH_WEIGHT_POWER));
+  const totalWeight = weights.reduce((sum, w) => sum + w, 0);
+
+  let r = Math.random() * totalWeight;
+  for (let i = 0; i < pool.length; i++) {
+    r -= weights[i];
+    if (r <= 0) return pool[i].title;
+  }
+
+  // Floating-point safety net; should basically never be reached.
+  return pool[pool.length - 1].title;
+}
+
+// ─── API helpers ──────────────────────────────────────────────────────────
+
+async function handleRateLimit(resp, signal) {
+  if (resp.status !== 429) return;
+
+  const retryAfter = parseInt(resp.headers.get('Retry-After')) || 5;
+  setStatus(`Rate limit reached. Retrying in ${retryAfter}s…`);
+
+  await new Promise((resolve, reject) => {
+    const timeout = setTimeout(resolve, retryAfter * 1000);
+    signal?.addEventListener('abort', () => {
+      clearTimeout(timeout);
+      reject(new DOMException('Aborted', 'AbortError'));
+    }, { once: true });
+  });
+}
+
+async function fetchCategoryMembers(categoryTitle, signal) {
+  let allMembers    = [];
+  let continueToken = null;
+  let pageCount     = 0;
+
+  do {
+    const params = new URLSearchParams({
+      action:  'query',
+      list:    'categorymembers',
+      cmtitle: categoryTitle,
+      cmtype:  'file|subcat',
+      cmprop:  'ids|title|type',
+      cmlimit: '500',
+      format:  'json',
+      origin:  '*',
+    });
+
+    if (continueToken) {
+      params.set('cmcontinue', continueToken);
+    }
+
+    const resp = await fetch(`${API_BASE}?${params}`, {
+      headers: { 'Api-User-Agent': USER_AGENT },
+      signal,
+    });
+
+    if (resp.status === 429) { await handleRateLimit(resp, signal); continue; }
+    if (!resp.ok) throw new Error(`Category API HTTP ${resp.status}`);
+
+    const data    = await resp.json();
+    allMembers    = allMembers.concat(data?.query?.categorymembers ?? []);
+    continueToken = data?.continue?.cmcontinue ?? null;
+    pageCount++;
+
+  } while (continueToken && pageCount < MAX_PAGES_PER_CATEGORY);
+
+  return allMembers;
+}
+
+/**
+ * Fetches image info for a single file title.
+ *
+ * Returns an object including `extmetadata` (the raw field from the API)
+ * so that isMetadataBanned() can inspect description, categories, etc.
+ * The MIME type check is preserved: non-renderable types throw so that
+ * findAndRenderImage can catch them and retry.
+ */
+async function fetchImageInfo(title, signal) {
+  const params = new URLSearchParams({
+    action:     'query',
+    titles:     title,
+    prop:       'imageinfo',
+    iiprop:     'url|extmetadata|mime',
+    iiurlwidth: '800',
+    format:     'json',
+    origin:     '*',
+  });
+
+  const resp = await fetch(`${API_BASE}?${params}`, {
+    headers: { 'Api-User-Agent': USER_AGENT },
+    signal,
+  });
+
+  if (resp.status === 429) {
+    await handleRateLimit(resp, signal);
+    return fetchImageInfo(title, signal);
+  }
+
+  if (!resp.ok) throw new Error(`Imageinfo API HTTP ${resp.status}`);
+
+  const data  = await resp.json();
+  const pages = data?.query?.pages;
+  if (!pages) return null;
+
+  const page = Object.values(pages)[0];
+  const info = page?.imageinfo?.[0];
+  if (!info) return null;
+
+  const RENDERABLE = [
+    'image/jpeg',
+    'image/png',
+    'image/gif',
+    'image/webp',
+    'image/svg+xml',
+    // note: image/tiff intentionally excluded — browsers can't render it natively
+  ];
+
+  if (!RENDERABLE.includes(info.mime)) {
+    throw new Error(`File is not a renderable image (${info.mime}). Retrying…`);
+  }
+
+  return {
+    src:         info.thumburl || info.url,
+    pageUrl:     info.descriptionurl,
+    title:       title.replace('File:', ''),
+    description: info.extmetadata?.ImageDescription?.value || '',
+    author:      info.extmetadata?.Artist?.value           || '',
+    license:     info.extmetadata?.LicenseShortName?.value || '',
+    // Passed through so isMetadataBanned() can inspect all metadata fields.
+    extmetadata: info.extmetadata ?? {},
+  };
+}
+
+// ─── Rendering ────────────────────────────────────────────────────────────
+
+function renderImage({ src, pageUrl, title, description, author, license }) {
+  const clean = html => {
+    const tmp = document.createElement('div');
+    tmp.innerHTML = html;
+    return tmp.textContent || tmp.innerText || '';
+  };
+
+  const img   = document.createElement('img');
+  img.src     = src;
+  img.alt     = title;
+  img.onerror = () => {
+    container.innerHTML = '<p>Image failed to load. Try again.</p>';
+  };
+
+  const caption = document.createElement('figcaption');
+
+  const link       = document.createElement('a');
+  link.href        = pageUrl;
+  link.target      = '_blank';
+  link.rel         = 'noopener noreferrer';
+  link.textContent = title;
+  caption.appendChild(link);
+
+  const meta = [];
+  if (author)  meta.push(`Author: ${clean(author)}`);
+  if (license) meta.push(`License: ${license}`);
+
+  if (meta.length) {
+    const small         = document.createElement('small');
+    small.style.display = 'block';
+    small.textContent   = meta.join(' · ');
+    caption.appendChild(small);
+  }
+
+  container.appendChild(img);
+  container.appendChild(caption);
+}
+
+function setStatus(msg) {
+  status.textContent = msg;
+}
+
+  </script>
+</body>
+</html>
