@@ -47,6 +47,14 @@ export const GLOBAL_BANNED_KEYWORDS = [
   'autopsy',
   'slaughter',
   'torture',
+  'disease',
+  'tumor',
+  'illness',
+  'infect',
+  'infus',
+  'burn',
+  'abuse',
+
 
   // End-of-life procedures
   'euthanis',  // euthanasia (British spelling)
@@ -54,6 +62,7 @@ export const GLOBAL_BANNED_KEYWORDS = [
 
   // Generally irrelevant for most categories. Might be overly aggressive since this is short for a substring.
   'map',
+  'named after',
 ];
 
 // ── Per-category ban lists ────────────────────────────────────────────────
@@ -75,16 +84,17 @@ export const CATEGORY_BANNED_KEYWORDS = {
     'abuse',     // animal abuse
     'cruelty',   // animal cruelty
     'starv',     // starving, starvation
+    'fight',
 
     // Remains (less specific than the global list)
     'skull',
     'skeleton',
     'bone',
+    'collection',
+    'specimen',
 
-    // Culturally derived / non-photographic content
+    // non-photographic content
     'named after',   // "Birds named after scientists", etc.
-    'in heraldry',
-    'in art',
     'as food',
     'as symbols',
     'in culture',
@@ -99,8 +109,6 @@ export const CATEGORY_BANNED_KEYWORDS = {
   // ── Birds ──────────────────────────────────────────────────────────────
   // Extends the Animals rules. Add bird-specific terms here.
   Birds: [
-    'egg collection',
-    'feather collection',
     'mounted',       // mounted specimens
   ],
 
@@ -111,6 +119,7 @@ export const CATEGORY_BANNED_KEYWORDS = {
     'pelt',
     'hide',
     'ivory',
+    'human',
   ],
 
   // ── Reptilia ───────────────────────────────────────────────────────────
