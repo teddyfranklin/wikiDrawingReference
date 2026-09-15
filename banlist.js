@@ -138,17 +138,7 @@ export const CATEGORY_BANNED_KEYWORDS = {
   // ── Objects (top-level) ────────────────────────────────────────────────
   // Activates for any category whose name contains 'objects' (case-insensitive).
   Objects: [
-    'weapon',
-    'firearm',
-    'ammunition',
-    'explosive',
-    'bomb',
-    'grenade',
-    'landmine',
-    'gun',
-    'rifle',
-    'pistol',
-    'knife',      // combat / tactical knives; adjust if you add a Cutlery category
+    
   ],
 
   // ── Places ─────────────────────────────────────────────────────────────

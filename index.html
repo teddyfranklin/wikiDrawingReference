@@ -113,15 +113,51 @@ const subcategory = document.getElementById('subcategory');
 const subcategories = {
   Animals: [
     ['Birds',    'Birds'],
-    ['Reptilia', 'Reptilia'],
+    ['Reptilia', 'Reptiles'],
     ['Mammals',  'Mammals'],
     ['Fish',     'Fish'],
   ],
   Objects: [
     ['Cities',   'Cities'],
     ['Vehicles', 'Vehicles'],
-    ['Castle', 'Castle'],
+    ['castle', 'Castles'],
     ['Locations', 'Locations'],
+  ],
+};
+
+const categoryDefinitions = {
+  birds: [
+    'Birds'
+  ],
+
+  reptiles: [
+    'Reptilia'
+  ],
+
+  mammals: [
+    'Mammals'
+  ],
+
+  fish: [
+    'Fish'
+  ],
+
+  cities: [
+    'Cities'
+  ],
+
+  vehicles: [
+    'Vehicles'
+  ],
+
+  castle: [
+    'Castles by country',
+    'Mansions',
+    'Palaces'
+  ],
+
+  locations: [
+    'Locations'
   ],
 };
 
@@ -397,7 +433,17 @@ const DEPTH_WEIGHT_POWER = 2;
  * walkTrace records the entire path taken during this attempt.
  */
 async function fetchRandomTitle(signal) {
-  let currentCategory = `Category:${subcategory.value}`;
+  const startingCategories =
+  categoryDefinitions[subcategory.value];
+
+const randomStartingCategory =
+  startingCategories[
+    Math.floor(Math.random() * startingCategories.length)
+  ];
+
+let currentCategory =
+  `Category:${randomStartingCategory}`;
+
   const MAX_DEPTH     = 4;
   const filePool      = [];
 
