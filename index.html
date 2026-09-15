@@ -83,9 +83,10 @@ const API_BASE   = 'https://commons.wikimedia.org/w/api.php';
 let lastRequestTime = 0;
 const MIN_INTERVAL  = 1000;
 
-// cap how many 500-item pages we fetch per category level.
-// 3 pages = up to 1,500 members considered at each level of the walk.
-const MAX_PAGES_PER_CATEGORY = 3;
+// How many files CirrusSearch returns per deepcategory query.
+// srsort=random re-shuffles the result set on every request, so each
+// click draws from a fresh random pool of up to this many candidates.
+const CIRRUS_SEARCH_LIMIT = 50;
 
 // How many times findAndRenderImage will silently retry after a ban-list
 // hit or non-renderable MIME type before surfacing an error to the user.
@@ -112,16 +113,16 @@ const subcategory = document.getElementById('subcategory');
 
 const subcategories = {
   Animals: [
-    ['birds',    'Birds'],
-    ['reptilia', 'Reptiles'],
-    ['mammals',  'Mammals'],
-    ['fish',     'Fish'],
+    ['Birds',    'Birds'],
+    ['Reptilia', 'Reptiles'],
+    ['Mammals',  'Mammals'],
+    ['Fish',     'Fish'],
   ],
   Objects: [
-    ['cities',   'Cities'],
-    ['vehicles', 'Vehicles'],
+    ['Cities',   'Cities'],
+    ['Vehicles', 'Vehicles'],
     ['castle', 'Castles'],
-    ['locations', 'Locations'],
+    ['Locations', 'Locations'],
   ],
 };
 
@@ -254,12 +255,13 @@ function stripHtml(html) {
 
 /**
  * Checks the final selected image's metadata against the global ban list
- * AND the keywords accumulated during the category walk.
+ * AND the active category keywords.
  *
  * Fields checked:
  *   • File title
  *   • ImageDescription
- *   • Categories
+ *   • Categories  ← incategory filter: every Wikimedia category the file
+ *                   belongs to is tested against the ban keyword lists
  *   • ObjectName
  */
 function isMetadataBanned(imageInfo, title, activeBanKeywords) {
@@ -318,9 +320,10 @@ async function loadRandomImage() {
 /**
  * Attempts to find and render one suitable (non-banned) image.
  *
- * If the chosen image is rejected — by the ban lists during the walk,
- * by a non-renderable MIME type, or by the final metadata check — the
- * function retries automatically up to MAX_FILTER_RETRIES times.
+ * If the chosen image is rejected — by the title-level ban filter,
+ * by a non-renderable MIME type, or by the final metadata/incategory
+ * check — the function retries automatically up to MAX_FILTER_RETRIES
+ * times. Each retry issues a fresh CirrusSearch query (new random seed).
  */
 async function findAndRenderImage(signal, attempt) {
   if (attempt > MAX_FILTER_RETRIES) {
@@ -330,7 +333,7 @@ async function findAndRenderImage(signal, attempt) {
   }
 
   // fetchRandomTitle returns the chosen title, active keywords, and
-  // the complete trace of the category walk that produced the title.
+  // a one-step trace of the CirrusSearch query that produced the title.
   const {
     title: randomTitle,
     activeBanKeywords,
@@ -367,10 +370,10 @@ async function findAndRenderImage(signal, attempt) {
 
   // Final diagnostic object.
   //
-  // "walk" contains every category examined during this attempt,
-  // including the number of members found, the number of files and
-  // subcategories that survived filtering, the active keywords at
-  // that point, and the subcategory selected for the next step.
+  // "walk" contains the single CirrusSearch step, including how many
+  // candidates were returned and how many survived the title-level
+  // filter. The metadata check below additionally scans all incategory
+  // tags via extmetadata.Categories against the ban keyword list.
   debugLog('METADATA CHECK', {
     title: randomTitle,
 
@@ -393,7 +396,8 @@ async function findAndRenderImage(signal, attempt) {
     ),
   });
 
-  // Final ban check: inspect the image's own metadata before rendering.
+  // Final ban check: inspect the image's own metadata — including its
+  // full category list (incategory filter) — before rendering.
   if (isMetadataBanned(
     imageInfo,
     randomTitle,
@@ -416,42 +420,46 @@ async function findAndRenderImage(signal, attempt) {
   setStatus('');
 }
 
-// ─── Category walk ────────────────────────────────────────────────────────
-
-// How strongly deeper files are favored over shallow ones.
-// Weight per file = (depth + 1) ^ DEPTH_WEIGHT_POWER.
-const DEPTH_WEIGHT_POWER = 2;
+// ─── CirrusSearch deepcategory ────────────────────────────────────────────
 
 /**
- * Performs the random category walk and returns:
- *   {
- *     title,
- *     activeBanKeywords,
- *     walkTrace
- *   }
+ * Selects a random file title from the deep category tree of the currently
+ * chosen subcategory using CirrusSearch's deepcategory: filter.
  *
- * walkTrace records the entire path taken during this attempt.
+ * Returns:
+ *   {
+ *     title,             – chosen File: title
+ *     activeBanKeywords,
+ *     walkTrace          – single-step trace for the METADATA CHECK log
+ *   }
  */
 async function fetchRandomTitle(signal) {
+  // Resolve the starting Wikimedia category name(s) for the chosen
+  // subcategory. subcategory.value may be mixed-case ('Birds'), but
+  // categoryDefinitions uses lower-case keys ('birds'), so normalise
+  // before lookup.
+  const lookupKey = subcategory.value.toLowerCase();
   const startingCategories =
-  categoryDefinitions[subcategory.value];
+    categoryDefinitions[lookupKey] ?? categoryDefinitions[subcategory.value];
 
-const randomStartingCategory =
-  startingCategories[
-    Math.floor(Math.random() * startingCategories.length)
-  ];
+  if (!startingCategories || startingCategories.length === 0) {
+    throw new Error(
+      `No category definition found for "${subcategory.value}". ` +
+      'Check categoryDefinitions.'
+    );
+  }
 
-let currentCategory =
-  `Category:${randomStartingCategory}`;
+  // When a subcategory maps to multiple root categories (e.g. "castle"
+  // maps to Castles by country, Mansions, Palaces), pick one at random
+  // so that images are spread evenly across all roots.
+  const rootCategory =
+    startingCategories[
+      Math.floor(Math.random() * startingCategories.length)
+    ];
 
-  const MAX_DEPTH     = 6;
-  const filePool      = [];
-
-  // Stores the complete sequence of steps taken during this walk.
-  const walkTrace = [];
-
-  // Pre-seed active ban keywords from the user's current dropdown selection
-  // so that the first category fetch is already filtered.
+  // Pre-seed ban keywords from the user's current dropdown selection so
+  // that the title-level filter and final metadata check share the same
+  // keyword set.
   const activeBanKeywords = new Set();
 
   getKeywordsForCategory(category.value).forEach(
@@ -463,152 +471,121 @@ let currentCategory =
   );
 
   debugLog('START', {
-    category: category.value,
+    category:    category.value,
     subcategory: subcategory.value,
-    maxDepth: MAX_DEPTH,
+    rootCategory,
+    searchType:  'CirrusSearch deepcategory',
     activeKeywords: [...activeBanKeywords],
   });
 
-  for (let depth = 0; depth <= MAX_DEPTH; depth++) {
-    const members = await fetchCategoryMembers(
-      currentCategory,
-      signal
-    );
+  // Fetch a randomly-ordered batch of files from the entire category tree.
+  const candidates = await fetchDeepCategoryFiles(rootCategory, signal);
 
-    debugLog('STEP', {
-      depth,
-      category: currentCategory,
-      members: members.length,
-    });
+  debugLog('CANDIDATES', {
+    rootCategory,
+    total: candidates.length,
+  });
 
-    // Filter files: skip any whose name contains a banned keyword.
-    const files = members.filter(m =>
-      m.type === 'file' &&
-      !isItemBanned(m.title, activeBanKeywords)
-    );
-
-    // Filter subcategories: skip any whose name contains a banned keyword.
-    const subcats = members.filter(m =>
-      m.type === 'subcat' &&
-      !isItemBanned(m.title, activeBanKeywords)
-    );
-
-    debugLog('STEP RESULT', {
-      depth,
-      category: currentCategory,
-      filesFound: files.length,
-      subcategoriesFound: subcats.length,
-      poolSizeBeforeAdd: filePool.length,
-    });
-
-    // Record this entire walk step.
-    walkTrace.push({
-      depth,
-      category: currentCategory,
-      membersFound: members.length,
-      filesFound: files.length,
-      subcategoriesFound: subcats.length,
-      activeKeywords: [...activeBanKeywords],
-    });
-
-    // Every non-banned file at this depth is eligible for selection.
-    for (const f of files) {
-      filePool.push({
-        title: f.title,
-        depth,
-      });
-    }
-
-    // No (non-banned) subcategories left — this is effectively a leaf.
-    if (subcats.length === 0) {
-      walkTrace[walkTrace.length - 1].stopped = 'no eligible subcategories';
-      break;
-    }
-
-    // Pick a random (non-banned) subcategory to descend into.
-    const chosen = subcats[
-      Math.floor(Math.random() * subcats.length)
-    ];
-
-    // Record which subcategory this step selected.
-    walkTrace[walkTrace.length - 1].chosenSubcategory = chosen.title;
-
-    debugLog('DESCEND', {
-      from: currentCategory,
-      to: chosen.title,
-      depth,
-    });
-
-    // Accumulate ban keywords from the chosen subcategory BEFORE descending.
-    getKeywordsForCategory(chosen.title).forEach(
-      kw => activeBanKeywords.add(kw)
-    );
-
-    debugLog(
-      'ACTIVE KEYWORDS',
-      [...activeBanKeywords]
-    );
-
-    currentCategory = chosen.title;
-  }
-
-  if (filePool.length === 0) {
-    throw new Error(
-      'Could not find an image in this category. Try again.'
-    );
-  }
-
-  // Prefer files not already shown this session.
-  // Fall back to the full pool if necessary.
-  const unseenPool = filePool.filter(
-    f => !shownTitles.has(f.title)
+  // ── Title-level filter ─────────────────────────────────────────────────
+  // Reject any file whose title contains a globally- or category-banned
+  // keyword. This mirrors the per-file check the old walk applied at each
+  // depth level before adding a file to the pool.
+  const filtered = candidates.filter(
+    title => !isItemBanned(title, activeBanKeywords)
   );
 
-  const pool = unseenPool.length > 0
-    ? unseenPool
-    : filePool;
+  debugLog('AFTER TITLE FILTER', {
+    before: candidates.length,
+    after:  filtered.length,
+  });
 
-  const selectedTitle = weightedRandomFile(pool);
+  // Prefer files not yet shown this session; fall back to the full
+  // filtered pool if everything has already been displayed.
+  const unseenPool = filtered.filter(t => !shownTitles.has(t));
+  const pool = unseenPool.length > 0 ? unseenPool : filtered;
+
+  if (pool.length === 0) {
+    throw new Error(
+      'Could not find a suitable image in this category. Try again.'
+    );
+  }
+
+  // Uniform random selection from the filtered pool.
+  // No depth weighting is needed — CirrusSearch already traverses all
+  // depths and srsort=random provides variety across repeated clicks.
+  const title = pool[Math.floor(Math.random() * pool.length)];
 
   debugLog('SELECTION', {
-    walkCategory: currentCategory,
-    totalCandidates: filePool.length,
-    unseenCandidates: unseenPool.length,
-    candidatesUsed: pool.length,
-    selected: selectedTitle,
-    activeKeywords: [...activeBanKeywords],
+    rootCategory,
+    totalCandidates:    candidates.length,
+    filteredCandidates: filtered.length,
+    unseenCandidates:   unseenPool.length,
+    candidatesUsed:     pool.length,
+    selected:           title,
+    activeKeywords:     [...activeBanKeywords],
   });
 
   return {
-    title: selectedTitle,
+    title,
     activeBanKeywords: [...activeBanKeywords],
-    walkTrace,
+    walkTrace: [{
+      category:         `Category:${rootCategory}`,
+      searchType:       'deepcategory (CirrusSearch)',
+      candidatesFound:  candidates.length,
+      afterTitleFilter: filtered.length,
+      activeKeywords:   [...activeBanKeywords],
+    }],
   };
 }
 
-function weightedRandomFile(pool) {
-  const weights = pool.map(
-    ({ depth }) =>
-      Math.pow(depth + 1, DEPTH_WEIGHT_POWER)
-  );
+/**
+ * Issues a CirrusSearch query for files anywhere in the deep category
+ * tree rooted at `categoryName` and returns their File: titles.
+ *
+ * Key parameters:
+ *   deepcategory:"<name>"  – Wikimedia CirrusSearch extension; recurses
+ *                            into all subcategories automatically, so no
+ *                            manual depth loop is needed.
+ *   srnamespace=6          – File namespace only (no articles, talk pages).
+ *   srsort=random          – Re-randomises the result page on every call,
+ *                            giving variety across repeated clicks.
+ *   srlimit=CIRRUS_SEARCH_LIMIT – Pool size for title filtering + selection.
+ */
+async function fetchDeepCategoryFiles(categoryName, signal) {
+  const params = new URLSearchParams({
+    action:      'query',
+    list:        'search',
+    srsearch:    `deepcategory:"${categoryName}"`,
+    srnamespace: '6',
+    srsort:      'random',
+    srlimit:     String(CIRRUS_SEARCH_LIMIT),
+    srinfo:      '',
+    srprop:      'title',
+    format:      'json',
+    origin:      '*',
+  });
 
-  const totalWeight = weights.reduce(
-    (sum, w) => sum + w,
-    0
-  );
-
-  let r = Math.random() * totalWeight;
-
-  for (let i = 0; i < pool.length; i++) {
-    r -= weights[i];
-
-    if (r <= 0) {
-      return pool[i].title;
+  const resp = await fetch(
+    `${API_BASE}?${params}`,
+    {
+      headers: {
+        'Api-User-Agent': USER_AGENT,
+      },
+      signal,
     }
+  );
+
+  if (resp.status === 429) {
+    await handleRateLimit(resp, signal);
+    return fetchDeepCategoryFiles(categoryName, signal);
   }
 
-  // Floating-point safety net; should basically never be reached.
-  return pool[pool.length - 1].title;
+  if (!resp.ok) {
+    throw new Error(`CirrusSearch API HTTP ${resp.status}`);
+  }
+
+  const data = await resp.json();
+  return (data?.query?.search ?? []).map(r => r.title);
 }
 
 // ─── API helpers ──────────────────────────────────────────────────────────
@@ -640,73 +617,6 @@ async function handleRateLimit(resp, signal) {
       { once: true }
     );
   });
-}
-
-async function fetchCategoryMembers(
-  categoryTitle,
-  signal
-) {
-  let allMembers    = [];
-  let continueToken = null;
-  let pageCount     = 0;
-
-  do {
-    const params = new URLSearchParams({
-      action:  'query',
-      list:    'categorymembers',
-      cmtitle: categoryTitle,
-      cmtype:  'file|subcat',
-      cmprop:  'ids|title|type',
-      cmlimit: '500',
-      format:  'json',
-      origin:  '*',
-    });
-
-    if (continueToken) {
-      params.set(
-        'cmcontinue',
-        continueToken
-      );
-    }
-
-    const resp = await fetch(
-      `${API_BASE}?${params}`,
-      {
-        headers: {
-          'Api-User-Agent': USER_AGENT,
-        },
-        signal,
-      }
-    );
-
-    if (resp.status === 429) {
-      await handleRateLimit(resp, signal);
-      continue;
-    }
-
-    if (!resp.ok) {
-      throw new Error(
-        `Category API HTTP ${resp.status}`
-      );
-    }
-
-    const data = await resp.json();
-
-    allMembers = allMembers.concat(
-      data?.query?.categorymembers ?? []
-    );
-
-    continueToken =
-      data?.continue?.cmcontinue ?? null;
-
-    pageCount++;
-
-  } while (
-    continueToken &&
-    pageCount < MAX_PAGES_PER_CATEGORY
-  );
-
-  return allMembers;
 }
 
 /**
