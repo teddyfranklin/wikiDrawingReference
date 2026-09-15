@@ -52,6 +52,8 @@ export const GLOBAL_BANNED_KEYWORDS = [
   'euthanis',  // euthanasia (British spelling)
   'euthaniz',  // euthanized, euthanization (American spelling)
 
+  // Generally irrelevant for most categories. Might be overly aggressive since this is short for a substring.
+  'map',
 ];
 
 // ── Per-category ban lists ────────────────────────────────────────────────
