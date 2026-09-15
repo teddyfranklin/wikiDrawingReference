@@ -110,6 +110,7 @@ export const CATEGORY_BANNED_KEYWORDS = {
   // Extends the Animals rules. Add bird-specific terms here.
   Birds: [
     'mounted',       // mounted specimens
+    'gallery',
   ],
 
   // ── Mammals ────────────────────────────────────────────────────────────

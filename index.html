@@ -112,16 +112,16 @@ const subcategory = document.getElementById('subcategory');
 
 const subcategories = {
   Animals: [
-    ['Birds',    'Birds'],
-    ['Reptilia', 'Reptiles'],
-    ['Mammals',  'Mammals'],
-    ['Fish',     'Fish'],
+    ['birds',    'Birds'],
+    ['reptilia', 'Reptiles'],
+    ['mammals',  'Mammals'],
+    ['fish',     'Fish'],
   ],
   Objects: [
-    ['Cities',   'Cities'],
-    ['Vehicles', 'Vehicles'],
+    ['cities',   'Cities'],
+    ['vehicles', 'Vehicles'],
     ['castle', 'Castles'],
-    ['Locations', 'Locations'],
+    ['locations', 'Locations'],
   ],
 };
 
@@ -444,7 +444,7 @@ const randomStartingCategory =
 let currentCategory =
   `Category:${randomStartingCategory}`;
 
-  const MAX_DEPTH     = 4;
+  const MAX_DEPTH     = 6;
   const filePool      = [];
 
   // Stores the complete sequence of steps taken during this walk.
