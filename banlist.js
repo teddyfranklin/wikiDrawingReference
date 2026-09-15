@@ -63,6 +63,7 @@ export const GLOBAL_BANNED_KEYWORDS = [
   // Generally irrelevant for most categories. Might be overly aggressive since this is short for a substring.
   'map',
   'named after',
+  'audio',
 ];
 
 // ── Per-category ban lists ────────────────────────────────────────────────

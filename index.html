@@ -135,7 +135,7 @@ const categoryDefinitions = {
   ],
 
   mammals: [
-    'Mammals'
+    'mammalia',
   ],
 
   fish: [
@@ -322,17 +322,25 @@ async function loadRandomImage() {
  * by a non-renderable MIME type, or by the final metadata check — the
  * function retries automatically up to MAX_FILTER_RETRIES times.
  */
-async function findAndRenderImage(signal, attempt) {
+/**
+ * Attempts to find and render one suitable (non-banned) image.
+ *
+ * If the chosen image is rejected — by the ban lists during the walk,
+ * by a non-renderable MIME type, or by the final metadata check — the
+ * function retries automatically up to MAX_FILTER_RETRIES times.
+ */
+ async function findAndRenderImage(signal, attempt) {
   if (attempt > MAX_FILTER_RETRIES) {
     throw new Error(
       'Could not find a suitable image after several tries. Please try again.'
     );
   }
 
-  // fetchRandomTitle returns the chosen title, active keywords, and
-  // the complete trace of the category walk that produced the title.
+  // fetchRandomTitle returns the chosen title, the exact category
+  // containing that file, active keywords, and the complete walk trace.
   const {
     title: randomTitle,
+    selectedFromCategory,
     activeBanKeywords,
     walkTrace
   } = await fetchRandomTitle(signal);
@@ -367,16 +375,21 @@ async function findAndRenderImage(signal, attempt) {
 
   // Final diagnostic object.
   //
-  // "walk" contains every category examined during this attempt,
+  // selectedFromCategory is the exact Wikimedia Commons category
+  // whose member list contained the file ultimately selected.
+  //
+  // walk contains every category examined during this attempt,
   // including the number of members found, the number of files and
   // subcategories that survived filtering, the active keywords at
   // that point, and the subcategory selected for the next step.
   debugLog('METADATA CHECK', {
     title: randomTitle,
 
+    selectedFromCategory,
+
     walk: walkTrace,
 
-    finalCategory: subcategory.value,
+    userSelectedCategory: subcategory.value,
 
     activeKeywords: activeBanKeywords,
 
@@ -416,6 +429,7 @@ async function findAndRenderImage(signal, attempt) {
   setStatus('');
 }
 
+
 // ─── Category walk ────────────────────────────────────────────────────────
 
 // How strongly deeper files are favored over shallow ones.
@@ -426,6 +440,7 @@ const DEPTH_WEIGHT_POWER = 2;
  * Performs the random category walk and returns:
  *   {
  *     title,
+ *     selectedFromCategory,
  *     activeBanKeywords,
  *     walkTrace
  *   }
@@ -434,18 +449,18 @@ const DEPTH_WEIGHT_POWER = 2;
  */
 async function fetchRandomTitle(signal) {
   const startingCategories =
-  categoryDefinitions[subcategory.value];
+    categoryDefinitions[subcategory.value];
 
-const randomStartingCategory =
-  startingCategories[
-    Math.floor(Math.random() * startingCategories.length)
-  ];
+  const randomStartingCategory =
+    startingCategories[
+      Math.floor(Math.random() * startingCategories.length)
+    ];
 
-let currentCategory =
-  `Category:${randomStartingCategory}`;
+  let currentCategory =
+    `Category:${randomStartingCategory}`;
 
-  const MAX_DEPTH     = 6;
-  const filePool      = [];
+  const MAX_DEPTH = 6;
+  const filePool = [];
 
   // Stores the complete sequence of steps taken during this walk.
   const walkTrace = [];
@@ -465,6 +480,7 @@ let currentCategory =
   debugLog('START', {
     category: category.value,
     subcategory: subcategory.value,
+    startingCategory: currentCategory,
     maxDepth: MAX_DEPTH,
     activeKeywords: [...activeBanKeywords],
   });
@@ -512,16 +528,22 @@ let currentCategory =
     });
 
     // Every non-banned file at this depth is eligible for selection.
+    //
+    // Store the source category with each file so we can later identify
+    // exactly which Wikimedia category supplied the selected image.
     for (const f of files) {
       filePool.push({
         title: f.title,
         depth,
+        sourceCategory: currentCategory,
       });
     }
 
     // No (non-banned) subcategories left — this is effectively a leaf.
     if (subcats.length === 0) {
-      walkTrace[walkTrace.length - 1].stopped = 'no eligible subcategories';
+      walkTrace[walkTrace.length - 1].stopped =
+        'no eligible subcategories';
+
       break;
     }
 
@@ -531,7 +553,9 @@ let currentCategory =
     ];
 
     // Record which subcategory this step selected.
-    walkTrace[walkTrace.length - 1].chosenSubcategory = chosen.title;
+    walkTrace[
+      walkTrace.length - 1
+    ].chosenSubcategory = chosen.title;
 
     debugLog('DESCEND', {
       from: currentCategory,
@@ -568,24 +592,53 @@ let currentCategory =
     ? unseenPool
     : filePool;
 
-  const selectedTitle = weightedRandomFile(pool);
+  // Returns the complete selected file object rather than only its title.
+  const selectedFile = weightedRandomFile(pool);
 
   debugLog('SELECTION', {
-    walkCategory: currentCategory,
+    selected: selectedFile.title,
+
+    // Exact Wikimedia category that contained the selected file.
+    selectedFromCategory: selectedFile.sourceCategory,
+
+    // Depth where the selected file entered the candidate pool.
+    selectedAtDepth: selectedFile.depth,
+
+    // Category where the walk itself eventually ended.
+    walkEndedAtCategory: currentCategory,
+
     totalCandidates: filePool.length,
     unseenCandidates: unseenPool.length,
     candidatesUsed: pool.length,
-    selected: selectedTitle,
+
     activeKeywords: [...activeBanKeywords],
   });
 
   return {
-    title: selectedTitle,
-    activeBanKeywords: [...activeBanKeywords],
+    title: selectedFile.title,
+
+    selectedFromCategory:
+      selectedFile.sourceCategory,
+
+    activeBanKeywords:
+      [...activeBanKeywords],
+
     walkTrace,
   };
 }
 
+
+/**
+ * Selects a file using depth-weighted randomness.
+ *
+ * Returns the COMPLETE selected file object:
+ *
+ * {
+ *   title,
+ *   depth,
+ *   sourceCategory
+ * }
+ */
 function weightedRandomFile(pool) {
   const weights = pool.map(
     ({ depth }) =>
@@ -603,12 +656,12 @@ function weightedRandomFile(pool) {
     r -= weights[i];
 
     if (r <= 0) {
-      return pool[i].title;
+      return pool[i];
     }
   }
 
   // Floating-point safety net; should basically never be reached.
-  return pool[pool.length - 1].title;
+  return pool[pool.length - 1];
 }
 
 // ─── API helpers ──────────────────────────────────────────────────────────
