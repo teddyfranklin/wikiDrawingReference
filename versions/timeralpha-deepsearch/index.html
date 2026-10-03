@@ -1,0 +1,1008 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Wikimedia Random Image</title>
+  <style>
+    body {
+      font-family: sans-serif;
+      max-width: 800px;
+      margin: 40px auto;
+      padding: 0 16px;
+      text-align: center;
+    }
+    #btn {
+      padding: 10px 24px;
+      font-size: 1rem;
+      cursor: pointer;
+    }
+
+    /* Added only to place the dropdowns under the button */
+    #category-container {
+      margin-top: 10px;
+    }
+
+    #category-container select {
+      margin: 4px;
+      padding: 6px;
+    }
+
+    #status {
+      margin: 12px 0;
+      min-height: 1.2em;
+      color: #555;
+      font-size: 0.9rem;
+    }
+    #image-container {
+      margin-top: 16px;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 16px;
+    }
+    #image-container.multi img {
+      max-height: 35vh;
+    }
+    #image-container img {
+      max-width: 100%;
+      max-height: 70vh;
+      display: block;
+      margin: 0 auto;
+    }
+    #image-container figcaption {
+      margin-top: 8px;
+      font-size: 0.85rem;
+      color: #444;
+    }
+    #image-container a {
+      color: #0645ad;
+    }
+  </style>
+</head>
+<body>
+  <h1>Wikimedia Commons Random Image</h1>
+
+  <!-- Setup (initial state) -->
+  <div id="setup">
+    <div id="category-container">
+      <input type="text" id="custom-category" placeholder="Custom category (optional)">
+
+      <select id="category">
+        <option value="Animals">Animals</option>
+        <option value="Objects">Objects</option>
+      </select>
+
+      <select id="subcategory"></select>
+    </div>
+
+    <div id="session-options">
+      <label>Rounds:
+        <select id="image-count">
+          <option value="5">5</option>
+          <option value="10">10</option>
+          <option value="15">15</option>
+          <option value="20">20</option>
+          <option value="25">25</option>
+          <option value="30">30</option>
+        </select>
+      </label>
+
+      <label>Images at once:
+        <select id="images-at-once">
+          <option value="1">1</option>
+          <option value="2">2</option>
+          <option value="3">3</option>
+          <option value="4">4</option>
+        </select>
+      </label>
+
+      <label>Time per round:
+        <select id="image-time">
+          <option value="30">30s</option>
+          <option value="60">1m</option>
+          <option value="120">2m</option>
+          <option value="180">3m</option>
+          <option value="300">5m</option>
+          <option value="600">10m</option>
+        </select>
+      </label>
+    </div>
+
+    <button id="btn">Start session</button>
+  </div>
+
+  <!-- Session controls -->
+  <div id="session" hidden>
+    <div id="progress"></div>
+    <div id="timer"></div>
+    <button id="back">Skip backward</button>
+    <button id="reroll">Reroll</button>
+    <select id="reroll-which" hidden></select>
+    <button id="pause">Pause</button>
+    <button id="forward">Skip forward</button>
+    <button id="end">End session</button>
+  </div>
+
+  <div id="status"></div>
+  <figure id="image-container"></figure>
+
+  <!-- type="module" is required for the banlist.js import below -->
+
+<script type="module">
+
+import { GLOBAL_BANNED_KEYWORDS, CATEGORY_BANNED_KEYWORDS } from './banlist.js';
+
+const USER_AGENT = 'WikimediaRandomImageViewer/1.0 (student project; tf563@drexel.edu)';
+const API_BASE   = 'https://commons.wikimedia.org/w/api.php';
+
+const MIN_INTERVAL  = 1000;
+
+// How many files CirrusSearch returns per deepcategory query.
+// srsort=random re-shuffles the result set on every request, so each
+// request draws from a fresh random pool of up to this many candidates.
+const CIRRUS_SEARCH_LIMIT = 50;
+
+// How many times findAndRenderImage will silently retry after a ban-list
+// hit or non-renderable MIME type before surfacing an error to the user.
+const MAX_FILTER_RETRIES = 5;
+
+// Set to false to disable walk/filter debugging logs.
+const DEBUG_WALK = true;
+
+function debugLog(...args) {
+  if (DEBUG_WALK) console.log('[Walk]', ...args);
+}
+
+// track the AbortController for the current in-flight request chain.
+let currentController = null;
+
+// Titles already shown this session, so we can avoid repeats.
+const shownTitles = new Set();
+
+const btn         = document.getElementById('btn');
+const status      = document.getElementById('status');
+const container   = document.getElementById('image-container');
+const category    = document.getElementById('category');
+const subcategory = document.getElementById('subcategory');
+const customCategory = document.getElementById('custom-category');
+const imageCount  =document.getElementById('image-count');
+const imageTime   = document.getElementById('image-time');
+const atOnce      = document.getElementById('images-at-once');
+const rerollWhich = document.getElementById('reroll-which');
+const setupEl     = document.getElementById('setup');
+const sessionEl   = document.getElementById('session');
+const progressEl  = document.getElementById('progress');
+const timerEl     = document.getElementById('timer');
+const rerollBtn   = document.getElementById('reroll');
+const pauseBtn    = document.getElementById('pause');
+const endBtn      = document.getElementById('end');
+const backBtn     = document.getElementById('back');
+const forwardBtn  = document.getElementById('forward');
+
+const MAX_REROLLS = 3;
+
+// Current session state, or null when on the initial screen.
+let session = null;
+
+const subcategories = {
+  Animals: [
+    ['birds',    'Birds'],
+    ['reptilia', 'Reptiles'],
+    ['mammals',  'Mammals'],
+    ['fish',     'Fish'],
+  ],
+  Objects: [
+    ['cities',   'Cities'],
+    ['vehicles', 'Vehicles'],
+    ['castle', 'Castles'],
+    ['locations', 'Locations'],
+  ],
+};
+
+const categoryDefinitions = {
+  birds: [
+    'Birds'
+  ],
+
+  reptilia: [
+    'Reptilia'
+  ],
+
+  mammals: [
+    'mammalia',
+  ],
+
+  fish: [
+    'Fish'
+  ],
+
+  cities: [
+    'Cities'
+  ],
+
+  vehicles: [
+    'Vehicles'
+  ],
+
+  castle: [
+    'Castles by country',
+    'Mansions',
+    'Palaces'
+  ],
+
+  locations: [
+    'Locations'
+  ],
+};
+
+function updateSubcategories() {
+  subcategory.innerHTML = '';
+
+  subcategories[category.value].forEach(([value, text]) => {
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = text;
+    subcategory.appendChild(option);
+  });
+}
+
+category.addEventListener('change', updateSubcategories);
+updateSubcategories();
+
+btn.addEventListener('click', startSession);
+rerollBtn.addEventListener('click', reroll);
+pauseBtn.addEventListener('click', togglePause);
+endBtn.addEventListener('click', endSession);
+backBtn.addEventListener('click', () => skipTo(session.index - 1));
+forwardBtn.addEventListener('click', () => skipTo(session.index + 1));
+
+// ─── Session flow ─────────────────────────────────────────────────────────
+
+function startSession() {
+  shownTitles.clear();
+
+  session = {
+    total:       parseInt(imageCount.value),
+    perRound:    parseInt(atOnce.value),
+    holders:     [],   // one element per image shown at once
+    seconds:     parseInt(imageTime.value),
+    index:       1,
+    rerollsLeft: MAX_REROLLS,
+    remaining:   0,
+    paused:      false,
+    loading:     false,
+    timer:       null,
+    history:     [],   // images shown in each round, so skipping back can revisit them
+  };
+
+  rerollWhich.innerHTML = '';
+  for (let i = 1; i <= session.perRound; i++) {
+    const option = document.createElement('option');
+    option.value = String(i - 1);
+    option.textContent = `Image ${i}`;
+    rerollWhich.appendChild(option);
+  }
+  rerollWhich.hidden = session.perRound === 1;
+
+  setupEl.hidden = true;
+  sessionEl.hidden = false;
+  pauseBtn.textContent = 'Pause';
+
+  showImage();
+}
+
+function endSession() {
+  if (currentController) currentController.abort();
+  if (session) clearInterval(session.timer);
+
+  session = null;
+  container.innerHTML = '';
+  setStatus('');
+
+  sessionEl.hidden = true;
+  setupEl.hidden = false;
+}
+
+function updateSessionUI() {
+  progressEl.textContent = `${session.perRound > 1 ? 'Round' : 'Image'} ${session.index} of ${session.total}`;
+  timerEl.textContent = `${session.remaining}s remaining`;
+  rerollBtn.textContent = `Reroll (${session.rerollsLeft} left)`;
+  rerollBtn.disabled = session.rerollsLeft === 0 || session.loading;
+  rerollWhich.disabled = rerollBtn.disabled;
+  backBtn.disabled = session.index <= 1 || session.loading;
+  forwardBtn.disabled = session.index >= session.total || session.loading;
+}
+
+function skipTo(index) {
+  if (session.loading || index < 1 || index > session.total) return;
+
+  session.index = index;
+  showImage(true);
+}
+
+function togglePause() {
+  session.paused = !session.paused;
+  pauseBtn.textContent = session.paused ? 'Play' : 'Pause';
+}
+
+function reroll() {
+  if (session.rerollsLeft === 0 || session.loading) return;
+
+  session.rerollsLeft--;
+  showImage(false, session.perRound > 1 ? parseInt(rerollWhich.value) : 0);
+}
+
+// Loads and shows the images for the current round, then starts its timer.
+// Keeps requesting until every image is displayed or the session ends.
+// With useHistory, images the round already has are re-shown instead.
+// With only (an image index), just that image is replaced.
+async function showImage(useHistory = false, only = null) {
+  const s = session;
+
+  clearInterval(s.timer);
+  if (currentController) currentController.abort();
+
+  currentController = new AbortController();
+  const { signal } = currentController;
+
+  s.loading = true;
+  s.remaining = s.seconds;
+
+  if (only === null) {
+    container.innerHTML = '';
+    container.classList.toggle('multi', s.perRound > 1);
+    s.holders = [];
+
+    for (let i = 0; i < s.perRound; i++) {
+      const slot = document.createElement('div');
+      const holder = document.createElement('div');
+
+      if (s.perRound > 1) {
+        const label = document.createElement('div');
+        label.textContent = `Image ${i + 1}`;
+        slot.appendChild(label);
+      }
+
+      slot.appendChild(holder);
+      container.appendChild(slot);
+      s.holders.push(holder);
+    }
+  } else {
+    s.holders[only].innerHTML = '';
+  }
+
+  updateSessionUI();
+  setStatus('Finding a random image…');
+
+  const round = s.history[s.index - 1] ??= [];
+  const indices = only === null
+    ? s.holders.map((_, i) => i)
+    : [only];
+
+  // Images load one at a time so two of them can never be the same file.
+  for (const i of indices) {
+    const cached = useHistory && round[i];
+
+    if (cached) {
+      renderImage(cached, s.holders[i]);
+      continue;
+    }
+
+    while (true) {
+      try {
+        round[i] = await findAndRenderImage(signal, 0, s.holders[i]);
+        break;
+      } catch (err) {
+        if (err.name === 'AbortError') return;
+
+        console.error(err);
+        setStatus(`${err.message} Trying again…`);
+
+        await new Promise(resolve => setTimeout(resolve, MIN_INTERVAL));
+        if (signal.aborted) return;
+      }
+    }
+  }
+
+  setStatus('');
+  s.loading = false;
+
+  // If an image fails to load, replace just that one.
+  s.holders.forEach((holder, i) => {
+    const img = holder.querySelector('img');
+    if (!img) return;
+
+    const replace = () => {
+      if (session === s && !s.loading) showImage(false, i);
+    };
+
+    img.onerror = replace;
+    if (img.complete && !img.naturalWidth) replace();
+  });
+
+  updateSessionUI();
+
+  s.timer = setInterval(() => {
+    if (s.paused) return;
+
+    s.remaining--;
+    updateSessionUI();
+
+    if (s.remaining <= 0) {
+      clearInterval(s.timer);
+
+      if (s.index >= s.total) {
+        endSession();
+      } else {
+        s.index++;
+        showImage(true);
+      }
+    }
+  }, 1000);
+}
+
+// ─── Ban-list helpers ──────────────────────────────────────────────────────
+
+/**
+ * Returns the keywords from CATEGORY_BANNED_KEYWORDS whose keys are found
+ * as case-insensitive substrings of `categoryName`.
+ *
+ * Example: 'Birds of Europe' contains 'Birds', so the Birds keyword list
+ * is returned (along with any other matching keys).
+ */
+function getKeywordsForCategory(categoryName) {
+  const name = categoryName
+    .replace(/^Category:/i, '')
+    .toLowerCase();
+
+  const keywords = [];
+
+  for (const [key, kws] of Object.entries(CATEGORY_BANNED_KEYWORDS)) {
+    if (name.includes(key.toLowerCase())) {
+      keywords.push(...kws);
+    }
+  }
+
+  return keywords;
+}
+
+/**
+ * Returns true if `text` contains any keyword from GLOBAL_BANNED_KEYWORDS
+ * OR from activeBanKeywords (an Array or Set). Case-insensitive.
+ *
+ * Debug logging reports which keyword caused the rejection.
+ */
+function isItemBanned(text, activeBanKeywords) {
+  const lower = text.toLowerCase();
+
+  const globalMatch = GLOBAL_BANNED_KEYWORDS.find(
+    kw => lower.includes(kw.toLowerCase())
+  );
+
+  if (globalMatch) {
+    debugLog('FILTERED', {
+      text,
+      source: 'global',
+      keyword: globalMatch,
+    });
+
+    return true;
+  }
+
+  const categoryMatch = [...activeBanKeywords].find(
+    kw => lower.includes(kw.toLowerCase())
+  );
+
+  if (categoryMatch) {
+    debugLog('FILTERED', {
+      text,
+      source: 'category',
+      keyword: categoryMatch,
+    });
+
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Strips HTML markup from a string. Used before checking metadata fields
+ * that may contain HTML (e.g. ImageDescription).
+ */
+function stripHtml(html) {
+  const tmp = document.createElement('div');
+  tmp.innerHTML = html;
+  return tmp.textContent || tmp.innerText || '';
+}
+
+/**
+ * Checks the final selected image's metadata against the global ban list
+ * AND the active category keywords.
+ *
+ * Fields checked:
+ *   • File title
+ *   • ImageDescription
+ *   • Categories
+ *   • ObjectName
+ */
+function isMetadataBanned(imageInfo, title, activeBanKeywords) {
+  const combined = [
+    title,
+    stripHtml(imageInfo.extmetadata?.ImageDescription?.value ?? ''),
+    stripHtml(imageInfo.extmetadata?.Categories?.value ?? ''),
+    stripHtml(imageInfo.extmetadata?.ObjectName?.value ?? ''),
+  ].join(' ');
+
+  return isItemBanned(combined, activeBanKeywords);
+}
+
+// ─── Main flow ────────────────────────────────────────────────────────────
+
+/**
+ * Attempts to find and render one suitable (non-banned) image.
+ *
+ * If the chosen image is rejected — by the title-level ban filter,
+ * by a non-renderable MIME type, or by the final metadata check — the
+ * function retries automatically up to MAX_FILTER_RETRIES times.
+ */
+/**
+ * Attempts to find and render one suitable (non-banned) image.
+ *
+ * If the chosen image is rejected — by the title-level ban filter,
+ * by a non-renderable MIME type, or by the final metadata check — the
+ * function retries automatically up to MAX_FILTER_RETRIES times.
+ */
+ async function findAndRenderImage(signal, attempt, target) {
+  if (attempt > MAX_FILTER_RETRIES) {
+    throw new Error(
+      'Could not find a suitable image after several tries. Please try again.'
+    );
+  }
+
+  // fetchRandomTitle returns the chosen title, the exact category
+  // active keywords, and a one-step trace of the search.
+  const {
+    title: randomTitle,
+    activeBanKeywords,
+    walkTrace
+  } = await fetchRandomTitle(signal);
+
+  setStatus(`Found: ${randomTitle} — checking…`);
+
+  let imageInfo;
+
+  try {
+    imageInfo = await fetchImageInfo(randomTitle, signal);
+  } catch (err) {
+    if (err.name === 'AbortError') throw err;
+
+    console.log(`Skipping "${randomTitle}": ${err.message}`);
+
+    setStatus(
+      `Skipping non-image file, trying another… ` +
+      `(${attempt + 1}/${MAX_FILTER_RETRIES + 1})`
+    );
+
+    return findAndRenderImage(signal, attempt + 1, target);
+  }
+
+  if (!imageInfo) {
+    setStatus(
+      `No image info found, trying another… ` +
+      `(${attempt + 1}/${MAX_FILTER_RETRIES + 1})`
+    );
+
+    return findAndRenderImage(signal, attempt + 1, target);
+  }
+
+  // Final diagnostic object.
+  //
+  // walk contains the single CirrusSearch step, including how many
+  // candidates were returned and how many survived the title filter.
+  debugLog('METADATA CHECK', {
+    title: randomTitle,
+
+    walk: walkTrace,
+
+    userSelectedCategory: subcategory.value,
+
+    activeKeywords: activeBanKeywords,
+
+    description: stripHtml(
+      imageInfo.extmetadata?.ImageDescription?.value ?? ''
+    ),
+
+    categories: stripHtml(
+      imageInfo.extmetadata?.Categories?.value ?? ''
+    ),
+
+    objectName: stripHtml(
+      imageInfo.extmetadata?.ObjectName?.value ?? ''
+    ),
+  });
+
+  // Final ban check: inspect the image's own metadata before rendering.
+  if (isMetadataBanned(
+    imageInfo,
+    randomTitle,
+    activeBanKeywords
+  )) {
+    debugLog('METADATA BAN', randomTitle);
+
+    setStatus(
+      `Image filtered by content policy, trying another… ` +
+      `(${attempt + 1}/${MAX_FILTER_RETRIES + 1})`
+    );
+
+    return findAndRenderImage(signal, attempt + 1, target);
+  }
+
+  // All checks passed — mark as shown and render.
+  shownTitles.add(randomTitle);
+
+  renderImage(imageInfo, target);
+
+  return imageInfo;
+}
+
+
+// ─── CirrusSearch deepcategory ────────────────────────────────────────────
+
+/**
+ * Selects a random file title from the deep category tree of the currently
+ * chosen subcategory using CirrusSearch's deepcategory: filter.
+ *
+ * Returns:
+ *   {
+ *     title,             – chosen File: title
+ *     activeBanKeywords,
+ *     walkTrace          – single-step trace for the METADATA CHECK log
+ *   }
+ */
+async function fetchRandomTitle(signal) {
+  // A typed custom category overrides the dropdown selection.
+  const custom = customCategory.value
+    .trim()
+    .replace(/^Category:/i, '');
+
+  const lookupKey = subcategory.value.toLowerCase();
+  const startingCategories = custom
+    ? [custom]
+    : categoryDefinitions[lookupKey] ?? categoryDefinitions[subcategory.value];
+
+  if (!startingCategories || startingCategories.length === 0) {
+    throw new Error(
+      `No category definition found for "${subcategory.value}". ` +
+      'Check categoryDefinitions.'
+    );
+  }
+
+  // When a subcategory maps to multiple root categories (e.g. "castle"
+  // maps to Castles by country, Mansions, Palaces), pick one at random
+  // so that images are spread evenly across all roots.
+  const rootCategory =
+    startingCategories[
+      Math.floor(Math.random() * startingCategories.length)
+    ];
+
+  // Pre-seed ban keywords from the user's current dropdown selection so
+  // that the title-level filter and final metadata check share the same
+  // keyword set.
+  const activeBanKeywords = new Set();
+
+  const selectedNames = custom
+    ? [custom]
+    : [category.value, subcategory.value];
+
+  selectedNames.forEach(name =>
+    getKeywordsForCategory(name).forEach(
+      kw => activeBanKeywords.add(kw)
+    )
+  );
+
+  debugLog('START', {
+    category:    category.value,
+    subcategory: subcategory.value,
+    rootCategory,
+    searchType:  'CirrusSearch deepcategory',
+    activeKeywords: [...activeBanKeywords],
+  });
+
+  // Fetch a randomly-ordered batch of files from the entire category tree.
+  const candidates = await fetchDeepCategoryFiles(rootCategory, signal);
+
+  debugLog('CANDIDATES', {
+    rootCategory,
+    total: candidates.length,
+  });
+
+  // ── Title-level filter ─────────────────────────────────────────────────
+  // Reject any file whose title contains a globally- or category-banned
+  // keyword.
+  const filtered = candidates.filter(
+    title => !isItemBanned(title, activeBanKeywords)
+  );
+
+  debugLog('AFTER TITLE FILTER', {
+    before: candidates.length,
+    after:  filtered.length,
+  });
+
+  // Never repeat an image within a session. If every candidate has
+  // been shown, throw so the caller requests another search.
+  const unseenPool = filtered.filter(t => !shownTitles.has(t));
+
+  if (unseenPool.length === 0) {
+    throw new Error(
+      'No unseen images found in this search.'
+    );
+  }
+
+  const pool = unseenPool;
+
+  // Uniform random selection from the filtered pool.
+  // No depth weighting is needed — CirrusSearch already traverses all
+  // depths and srsort=random provides variety across repeated requests.
+  const title = pool[Math.floor(Math.random() * pool.length)];
+
+  debugLog('SELECTION', {
+    rootCategory,
+    totalCandidates:    candidates.length,
+    filteredCandidates: filtered.length,
+    unseenCandidates:   unseenPool.length,
+    candidatesUsed:     pool.length,
+    selected:           title,
+    activeKeywords:     [...activeBanKeywords],
+  });
+
+  return {
+    title,
+    activeBanKeywords: [...activeBanKeywords],
+    walkTrace: [{
+      category:         `Category:${rootCategory}`,
+      searchType:       'deepcategory (CirrusSearch)',
+      candidatesFound:  candidates.length,
+      afterTitleFilter: filtered.length,
+      activeKeywords:   [...activeBanKeywords],
+    }],
+  };
+}
+
+// ─── API helpers ──────────────────────────────────────────────────────────
+
+async function handleRateLimit(resp, signal) {
+  if (resp.status !== 429) return;
+
+  const retryAfter =
+    parseInt(resp.headers.get('Retry-After')) || 5;
+
+  setStatus(
+    `Rate limit reached. Retrying in ${retryAfter}s…`
+  );
+
+  await new Promise((resolve, reject) => {
+    const timeout = setTimeout(
+      resolve,
+      retryAfter * 1000
+    );
+
+    signal?.addEventListener(
+      'abort',
+      () => {
+        clearTimeout(timeout);
+        reject(
+          new DOMException('Aborted', 'AbortError')
+        );
+      },
+      { once: true }
+    );
+  });
+}
+/**
+ * Issues a CirrusSearch query for files anywhere in the deep category
+ * tree rooted at `categoryName` and returns their File: titles.
+ *
+ * Key parameters:
+ *   deepcategory:"<name>"  – recurses into all subcategories automatically,
+ *                            so no manual depth loop is needed.
+ *   srnamespace=6          – File namespace only.
+ *   srsort=random          – Re-randomises the result page on every call.
+ *   srlimit=CIRRUS_SEARCH_LIMIT – Pool size for title filtering + selection.
+ */
+async function fetchDeepCategoryFiles(categoryName, signal) {
+  const params = new URLSearchParams({
+    action:      'query',
+    list:        'search',
+    srsearch:    `deepcategory:"${categoryName}"`,
+    srnamespace: '6',
+    srsort:      'random',
+    srlimit:     String(CIRRUS_SEARCH_LIMIT),
+    srinfo:      '',
+    srprop:      'title',
+    format:      'json',
+    origin:      '*',
+  });
+
+  const resp = await fetch(
+    `${API_BASE}?${params}`,
+    {
+      headers: {
+        'Api-User-Agent': USER_AGENT,
+      },
+      signal,
+    }
+  );
+
+  if (resp.status === 429) {
+    await handleRateLimit(resp, signal);
+    return fetchDeepCategoryFiles(categoryName, signal);
+  }
+
+  if (!resp.ok) {
+    throw new Error(`CirrusSearch API HTTP ${resp.status}`);
+  }
+
+  const data = await resp.json();
+  return (data?.query?.search ?? []).map(r => r.title);
+}
+
+/**
+ * Fetches image info for a single file title.
+ *
+ * Returns an object including extmetadata so that
+ * isMetadataBanned() can inspect description, categories, etc.
+ */
+async function fetchImageInfo(title, signal) {
+  const params = new URLSearchParams({
+    action:     'query',
+    titles:     title,
+    prop:       'imageinfo',
+    iiprop:     'url|extmetadata|mime',
+    iiurlwidth: '800',
+    format:     'json',
+    origin:     '*',
+  });
+
+  const resp = await fetch(
+    `${API_BASE}?${params}`,
+    {
+      headers: {
+        'Api-User-Agent': USER_AGENT,
+      },
+      signal,
+    }
+  );
+
+  if (resp.status === 429) {
+    await handleRateLimit(
+      resp,
+      signal
+    );
+
+    return fetchImageInfo(
+      title,
+      signal
+    );
+  }
+
+  if (!resp.ok) {
+    throw new Error(
+      `Imageinfo API HTTP ${resp.status}`
+    );
+  }
+
+  const data = await resp.json();
+  const pages = data?.query?.pages;
+
+  if (!pages) return null;
+
+  const page = Object.values(pages)[0];
+  const info = page?.imageinfo?.[0];
+
+  if (!info) return null;
+
+  const RENDERABLE = [
+    'image/jpeg',
+    'image/png',
+    'image/gif',
+    'image/webp',
+    'image/svg+xml',
+    // image/tiff intentionally excluded
+  ];
+
+  if (!RENDERABLE.includes(info.mime)) {
+    throw new Error(
+      `File is not a renderable image (${info.mime}). Retrying…`
+    );
+  }
+
+  return {
+    src:         info.thumburl || info.url,
+    pageUrl:     info.descriptionurl,
+    title:       title.replace('File:', ''),
+    description:
+      info.extmetadata?.ImageDescription?.value || '',
+    author:
+      info.extmetadata?.Artist?.value || '',
+    license:
+      info.extmetadata?.LicenseShortName?.value || '',
+    extmetadata:
+      info.extmetadata ?? {},
+  };
+}
+
+// ─── Rendering ────────────────────────────────────────────────────────────
+
+function renderImage({
+  src,
+  pageUrl,
+  title,
+  description,
+  author,
+  license
+}, target) {
+  const clean = html => {
+    const tmp = document.createElement('div');
+    tmp.innerHTML = html;
+    return (
+      tmp.textContent ||
+      tmp.innerText ||
+      ''
+    );
+  };
+
+  const img = document.createElement('img');
+
+  img.src = src;
+  img.alt = title;
+
+  const caption =
+    document.createElement('figcaption');
+
+  const link =
+    document.createElement('a');
+
+  link.href = pageUrl;
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  link.textContent = title;
+
+  caption.appendChild(link);
+
+  const meta = [];
+
+  if (author) {
+    meta.push(
+      `Author: ${clean(author)}`
+    );
+  }
+
+  if (license) {
+    meta.push(
+      `License: ${license}`
+    );
+  }
+
+  if (meta.length) {
+    const small =
+      document.createElement('small');
+
+    small.style.display = 'block';
+
+    small.textContent =
+      meta.join(' · ');
+
+    caption.appendChild(small);
+  }
+
+  target.appendChild(img);
+  target.appendChild(caption);
+}
+
+function setStatus(msg) {
+  status.textContent = msg;
+}
+</script>
+</body>
+</html>
