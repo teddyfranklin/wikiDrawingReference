@@ -29,12 +29,11 @@ const shownTitles = new Set();
 const btn         = document.getElementById('btn');
 const status      = document.getElementById('status');
 const container   = document.getElementById('image-container');
+const captionEl   = document.getElementById('caption');
 const category    = document.getElementById('category');
 const customCategory = document.getElementById('custom-category');
-const imageCount  =document.getElementById('image-count');
+const imageCount  = document.getElementById('image-count');
 const imageTime   = document.getElementById('image-time');
-const atOnce      = document.getElementById('images-at-once');
-const rerollWhich = document.getElementById('reroll-which');
 const setupEl     = document.getElementById('setup');
 const sessionEl   = document.getElementById('session');
 const progressEl  = document.getElementById('progress');
@@ -64,8 +63,6 @@ function startSession() {
 
   session = {
     total:       parseInt(imageCount.value),
-    perRound:    parseInt(atOnce.value),
-    holders:     [],   // one element per image shown at once
     seconds:     parseInt(imageTime.value),
     index:       1,
     rerollsLeft: MAX_REROLLS,
@@ -73,17 +70,8 @@ function startSession() {
     paused:      false,
     loading:     false,
     timer:       null,
-    history:     [],   // images shown in each round, so skipping back can revisit them
+    history:     [],   // image shown in each round, so skipping back can revisit it
   };
-
-  rerollWhich.innerHTML = '';
-  for (let i = 1; i <= session.perRound; i++) {
-    const option = document.createElement('option');
-    option.value = String(i - 1);
-    option.textContent = `Image ${i}`;
-    rerollWhich.appendChild(option);
-  }
-  rerollWhich.hidden = session.perRound === 1;
 
   setupEl.hidden = true;
   sessionEl.hidden = false;
@@ -98,6 +86,7 @@ function endSession() {
 
   session = null;
   container.innerHTML = '';
+  captionEl.innerHTML = '';
   setStatus('');
 
   sessionEl.hidden = true;
@@ -105,11 +94,10 @@ function endSession() {
 }
 
 function updateSessionUI() {
-  progressEl.textContent = `${session.perRound > 1 ? 'Round' : 'Image'} ${session.index} of ${session.total}`;
+  progressEl.textContent = `Image ${session.index}/${session.total}`;
   timerEl.textContent = `${session.remaining}s remaining`;
-  rerollBtn.textContent = `Reroll (${session.rerollsLeft} left)`;
+  rerollBtn.textContent = `Reroll (${session.rerollsLeft})`;
   rerollBtn.disabled = session.rerollsLeft === 0 || session.loading;
-  rerollWhich.disabled = rerollBtn.disabled;
   backBtn.disabled = session.index <= 1 || session.loading;
   forwardBtn.disabled = session.index >= session.total || session.loading;
 }
@@ -130,14 +118,13 @@ function reroll() {
   if (session.rerollsLeft === 0 || session.loading) return;
 
   session.rerollsLeft--;
-  showImage(false, session.perRound > 1 ? parseInt(rerollWhich.value) : 0);
+  showImage();
 }
 
-// Loads and shows the images for the current round, then starts its timer.
-// Keeps requesting until every image is displayed or the session ends.
-// With useHistory, images the round already has are re-shown instead.
-// With only (an image index), just that image is replaced.
-async function showImage(useHistory = false, only = null) {
+// Loads and shows the image for the current round, then starts its timer.
+// Keeps requesting until the image is displayed or the session ends.
+// With useHistory, an image the round already has is re-shown instead.
+async function showImage(useHistory = false) {
   const s = session;
 
   clearInterval(s.timer);
@@ -149,49 +136,20 @@ async function showImage(useHistory = false, only = null) {
   s.loading = true;
   s.remaining = s.seconds;
 
-  if (only === null) {
-    container.innerHTML = '';
-    container.classList.toggle('multi', s.perRound > 1);
-    s.holders = [];
-
-    for (let i = 0; i < s.perRound; i++) {
-      const slot = document.createElement('div');
-      const holder = document.createElement('div');
-
-      if (s.perRound > 1) {
-        const label = document.createElement('div');
-        label.textContent = `Image ${i + 1}`;
-        slot.appendChild(label);
-      }
-
-      slot.appendChild(holder);
-      container.appendChild(slot);
-      s.holders.push(holder);
-    }
-  } else {
-    s.holders[only].innerHTML = '';
-  }
+  container.innerHTML = '';
+  captionEl.innerHTML = '';
 
   updateSessionUI();
   setStatus('Finding a random image…');
 
-  const round = s.history[s.index - 1] ??= [];
-  const indices = only === null
-    ? s.holders.map((_, i) => i)
-    : [only];
+  const cached = useHistory && s.history[s.index - 1];
 
-  // Images load one at a time so two of them can never be the same file.
-  for (const i of indices) {
-    const cached = useHistory && round[i];
-
-    if (cached) {
-      renderImage(cached, s.holders[i]);
-      continue;
-    }
-
+  if (cached) {
+    renderImage(cached);
+  } else {
     while (true) {
       try {
-        round[i] = await findAndRenderImage(signal, 0, s.holders[i]);
+        s.history[s.index - 1] = await findAndRenderImage(signal, 0);
         break;
       } catch (err) {
         if (err.name === 'AbortError') return;
@@ -208,18 +166,17 @@ async function showImage(useHistory = false, only = null) {
   setStatus('');
   s.loading = false;
 
-  // If an image fails to load, replace just that one.
-  s.holders.forEach((holder, i) => {
-    const img = holder.querySelector('img');
-    if (!img) return;
+  // If the image fails to load, replace it.
+  const img = container.querySelector('img');
 
+  if (img) {
     const replace = () => {
-      if (session === s && !s.loading) showImage(false, i);
+      if (session === s && !s.loading) showImage();
     };
 
     img.onerror = replace;
     if (img.complete && !img.naturalWidth) replace();
-  });
+  }
 
   updateSessionUI();
 
@@ -354,7 +311,7 @@ function isMetadataBanned(imageInfo, title, activeBanKeywords) {
  * by a non-renderable MIME type, or by the final metadata check — the
  * function retries automatically up to MAX_FILTER_RETRIES times.
  */
- async function findAndRenderImage(signal, attempt, target) {
+ async function findAndRenderImage(signal, attempt) {
   if (attempt > MAX_FILTER_RETRIES) {
     throw new Error(
       'Could not find a suitable image after several tries. Please try again.'
@@ -386,7 +343,7 @@ function isMetadataBanned(imageInfo, title, activeBanKeywords) {
       `(${attempt + 1}/${MAX_FILTER_RETRIES + 1})`
     );
 
-    return findAndRenderImage(signal, attempt + 1, target);
+    return findAndRenderImage(signal, attempt + 1);
   }
 
   if (!imageInfo) {
@@ -395,7 +352,7 @@ function isMetadataBanned(imageInfo, title, activeBanKeywords) {
       `(${attempt + 1}/${MAX_FILTER_RETRIES + 1})`
     );
 
-    return findAndRenderImage(signal, attempt + 1, target);
+    return findAndRenderImage(signal, attempt + 1);
   }
 
   // Final diagnostic object.
@@ -444,13 +401,13 @@ function isMetadataBanned(imageInfo, title, activeBanKeywords) {
       `(${attempt + 1}/${MAX_FILTER_RETRIES + 1})`
     );
 
-    return findAndRenderImage(signal, attempt + 1, target);
+    return findAndRenderImage(signal, attempt + 1);
   }
 
   // All checks passed — mark as shown and render.
   shownTitles.add(randomTitle);
 
-  renderImage(imageInfo, target);
+  renderImage(imageInfo);
 
   return imageInfo;
 }
@@ -538,7 +495,9 @@ async function randomPotdTitles(signal) {
  */
 async function fetchRandomTitle(signal) {
   const custom = customCategory.value.trim().replace(/^Category:/i, '');
-  let source = category.value;
+  // No filter chosen falls back to quality images.
+  const filter = category.value || 'quality';
+  let source = filter;
   let candidates;
 
   if (custom) {
@@ -548,14 +507,14 @@ async function fetchRandomTitle(signal) {
       `incategory:"Quality images" deepcat:"${custom.replace(/"/g, '')}"`,
       signal
     );
-  } else if (category.value === 'potd') {
+  } else if (filter === 'potd') {
     candidates = await randomPotdTitles(signal);
-  } else if (category.value === 'fpc') {
+  } else if (filter === 'fpc') {
     candidates = (await searchRandomTitles(
       `prefix:"${FPC_PREFIX}File:"`, signal, 4
     )).map(t => t.slice(FPC_PREFIX.length));
   } else {
-    candidates = await searchRandomTitles(SEARCH_QUERIES[category.value], signal);
+    candidates = await searchRandomTitles(SEARCH_QUERIES[filter], signal);
   }
 
   const none = new Set();
@@ -769,7 +728,7 @@ function renderImage({
   description,
   author,
   license
-}, target) {
+}) {
   const clean = html => {
     const tmp = document.createElement('div');
     tmp.innerHTML = html;
@@ -785,9 +744,6 @@ function renderImage({
   img.src = src;
   img.alt = title;
 
-  const caption =
-    document.createElement('figcaption');
-
   const link =
     document.createElement('a');
 
@@ -796,7 +752,7 @@ function renderImage({
   link.rel = 'noopener noreferrer';
   link.textContent = title;
 
-  caption.appendChild(link);
+  captionEl.appendChild(link);
 
   const meta = [];
 
@@ -816,16 +772,13 @@ function renderImage({
     const small =
       document.createElement('small');
 
-    small.style.display = 'block';
-
     small.textContent =
       meta.join(' · ');
 
-    caption.appendChild(small);
+    captionEl.appendChild(small);
   }
 
-  target.appendChild(img);
-  target.appendChild(caption);
+  container.appendChild(img);
 }
 
 function setStatus(msg) {
