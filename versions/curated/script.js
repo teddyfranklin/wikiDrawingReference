@@ -49,7 +49,8 @@ const MAX_REROLLS = 3;
 // Current session state, or null when on the initial screen.
 let session = null;
 
-btn.addEventListener('click', startSession);
+// Wait for the press to spring back before switching to the session screen.
+btn.addEventListener('click', () => setTimeout(startSession, 250));
 rerollBtn.addEventListener('click', reroll);
 pauseBtn.addEventListener('click', togglePause);
 endBtn.addEventListener('click', endSession);

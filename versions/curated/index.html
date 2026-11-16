@@ -8,8 +8,17 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Merriweather&family=Merriweather+Sans:wght@300;400&display=swap" rel="stylesheet">
   <style>
+    /* Lets the start button's fill position animate smoothly */
+    @property --fill {
+      syntax: '<percentage>';
+      inherits: true;
+      initial-value: 0%;
+    }
+
     :root {
       --accent: #8f8eac;
+      --accent-dark: #7675a0;
+      --highlight: #969bff;
       --ink: #000;
       --border: 2px solid var(--ink);
       --font-display: 'Merriweather', Georgia, serif;
@@ -95,7 +104,7 @@
       gap: 16px;
     }
 
-    .field-group .select-box {
+    .field-group .boxed-dropdown {
       margin-top: 2px;
     }
 
@@ -119,68 +128,163 @@
       color: rgba(0, 0, 0, 0.5);
     }
 
-    .select-box {
+    /* ─── Dropdowns ──────────────────────────────────────────── */
+
+    .dropdown {
       position: relative;
     }
 
-    .select-box select {
+    .dropdown-button {
       width: 100%;
-      appearance: none;
-      cursor: pointer;
-      padding-right: 36px;
-    }
-
-    .select-box select:invalid {
-      color: rgba(0, 0, 0, 0.75);
-    }
-
-    .select-box select option {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      background: #fff;
       color: var(--ink);
+      text-align: left;
+      white-space: nowrap;
+      cursor: pointer;
+      transition: background-color 400ms ease-in-out, color 400ms ease-in-out;
     }
 
-    .select-box img {
-      position: absolute;
-      left: 196px;
-      top: 8px;
-      transform: rotate(90deg);
-      pointer-events: none;
+    /* First text grows so the value and arrow sit at the right edge */
+    .dropdown-button > :first-child {
+      flex: 1;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
 
     .line-field {
       height: 36px;
+      padding: 0 6px;
+      border: 0;
       border-bottom: var(--border);
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
     }
 
-    .line-field select {
-      appearance: none;
-      border: 0;
-      background: transparent;
-      padding: 0 3px 0 8px;
-      text-align: right;
-      text-align-last: right;
-      cursor: pointer;
+    /* Arrow is masked from the asset and painted with currentColor,
+       so it fades black-to-white along with the text */
+    .chevron {
+      width: 20px;
+      height: 20px;
+      flex-shrink: 0;
+      background-color: currentColor;
+      -webkit-mask: url(assets/arrow-right.svg) center / contain no-repeat;
+      mask: url(assets/arrow-right.svg) center / contain no-repeat;
+      transform: rotate(90deg);
+      transition: transform 400ms ease-in-out;
     }
+
+    /* Open: arrow flips 180 degrees */
+    .dropdown.is-open .chevron {
+      transform: rotate(270deg);
+    }
+
+    .dropdown-menu {
+      position: absolute;
+      top: 100%;
+      left: 0;
+      z-index: 10;
+      display: none;
+      width: 100%;
+      margin: 0;
+      padding: 6px 0 12px;
+      list-style: none;
+      border: var(--border);
+      border-top: none;
+      background-color: #fff;
+      transition: background-color 400ms ease-in-out;
+    }
+
+    .dropdown.is-open .dropdown-menu {
+      display: block;
+    }
+
+    .dropdown-option {
+      display: block;
+      width: 100%;
+      padding: 3px 8px;
+      border: 0;
+      background: none;
+      color: var(--ink);
+      text-align: left;
+      white-space: nowrap;
+      cursor: pointer;
+      transition: color 400ms ease-in-out;
+    }
+
+    /* Line field options line up under the value (arrow + gap + padding) */
+    .line-dropdown .dropdown-option {
+      text-align: right;
+      padding-right: 32px;
+    }
+
+    /* Hover on: black fill, white text and arrow */
+    .dropdown:hover :is(.dropdown-button, .dropdown-menu) {
+      background-color: var(--ink);
+      color: #fff;
+    }
+
+    .dropdown:hover .dropdown-option {
+      color: #fff;
+    }
+
+    /* Hovered option inside the open menu turns lavender */
+    .dropdown:hover .dropdown-option:is(:hover, :focus-visible) {
+      color: var(--highlight);
+    }
+
+    /* ─── Start button ───────────────────────────────────────── */
 
     .start {
+      --fill: 0%;
       grid-column: 1 / -1;
       height: 65px;
+      padding: 0;
       border: var(--border);
-      background: #fff;
+      /* Purple sweeps down from the top with a soft leading edge */
+      background: linear-gradient(180deg,
+        var(--accent-dark) calc(var(--fill) - 20%),
+        #fff var(--fill));
       cursor: pointer;
+      transition: --fill 500ms ease-in-out, transform 150ms ease-out;
     }
 
-    .start:hover,
+    /* Label fills the whole button so its white/black split lines up with the fill edge */
+    .start-label {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      height: 100%;
+      color: transparent;
+      background: linear-gradient(180deg,
+        #fff calc(var(--fill) - 10%),
+        var(--ink) calc(var(--fill) - 10%));
+      -webkit-background-clip: text;
+      background-clip: text;
+    }
+
+    .start:is(:hover, :focus-visible) {
+      --fill: 120%;
+    }
+
+    /* Holding click squishes to .8, releasing springs back to 1 */
+    .start:active {
+      transform: scale(0.8);
+    }
+
     .controls button:hover:not(:disabled) {
       background: var(--accent);
       color: #fff;
     }
 
-    :is(.boxed, .line-field select, .start, .controls button):focus-visible {
+    :is(.boxed, .dropdown-button, .start, .controls button):focus-visible {
       outline: 2px solid var(--accent);
       outline-offset: 2px;
+    }
+
+    .dropdown-option:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: -2px;
     }
 
     /* ─── Session screen ─────────────────────────────────────── */
@@ -303,11 +407,6 @@
         row-gap: 32px;
       }
 
-      .select-box img {
-        left: auto;
-        right: 14px;
-      }
-
       .session {
         padding-top: 32px;
       }
@@ -333,7 +432,7 @@
 </head>
 <body>
   <header class="topbar">
-    <h1>Wikipedia Art Practice</h1>
+    <h1>Wikipedia Art Reference</h1>
   </header>
 
   <main>
@@ -353,47 +452,61 @@
                  placeholder="Type a category name"
                  title="Optional: shows quality images from this category">
 
-          <div class="select-box">
-            <select id="category" class="boxed" aria-label="Category filter" required>
-              <option value="" selected hidden>Select a category filter</option>
-              <option value="quality">Quality images</option>
-              <option value="potd">Picture of the day</option>
-              <option value="fpc">Featured picture candidates</option>
-              <option value="featured">Featured pictures</option>
-            </select>
-            <img src="assets/arrow-right.svg" width="20" height="20" alt="">
+          <div class="dropdown boxed-dropdown">
+            <button class="dropdown-button boxed" type="button" aria-haspopup="listbox" aria-expanded="false">
+              <span class="dropdown-value">Select a category filter</span>
+              <span class="chevron" aria-hidden="true"></span>
+            </button>
+            <ul class="dropdown-menu" role="listbox" aria-label="Category filter">
+              <li role="none"><button class="dropdown-option" type="button" role="option" data-value="">None</button></li>
+              <li role="none"><button class="dropdown-option" type="button" role="option" data-value="quality">Quality images</button></li>
+              <li role="none"><button class="dropdown-option" type="button" role="option" data-value="potd">Picture of the day</button></li>
+              <li role="none"><button class="dropdown-option" type="button" role="option" data-value="fpc">Featured picture candidates</button></li>
+              <li role="none"><button class="dropdown-option" type="button" role="option" data-value="featured">Featured pictures</button></li>
+            </ul>
+            <input type="hidden" id="category" value="">
           </div>
         </div>
 
         <div class="field-group">
           <h2>Session selection</h2>
 
-          <label class="line-field">
-            <span>Round amount:</span>
-            <select id="image-count">
-              <option value="5">5</option>
-              <option value="10">10</option>
-              <option value="15">15</option>
-              <option value="20">20</option>
-              <option value="25">25</option>
-              <option value="30">30</option>
-            </select>
-          </label>
+          <div class="dropdown line-dropdown">
+            <button class="dropdown-button line-field" type="button" aria-haspopup="listbox" aria-expanded="false">
+              <span>Round amount:</span>
+              <span class="dropdown-value">5</span>
+              <span class="chevron" aria-hidden="true"></span>
+            </button>
+            <ul class="dropdown-menu" role="listbox" aria-label="Round amount">
+              <li role="none"><button class="dropdown-option" type="button" role="option" data-value="5" aria-selected="true">5</button></li>
+              <li role="none"><button class="dropdown-option" type="button" role="option" data-value="10">10</button></li>
+              <li role="none"><button class="dropdown-option" type="button" role="option" data-value="15">15</button></li>
+              <li role="none"><button class="dropdown-option" type="button" role="option" data-value="20">20</button></li>
+              <li role="none"><button class="dropdown-option" type="button" role="option" data-value="25">25</button></li>
+              <li role="none"><button class="dropdown-option" type="button" role="option" data-value="30">30</button></li>
+            </ul>
+            <input type="hidden" id="image-count" value="5">
+          </div>
 
-          <label class="line-field">
-            <span>Round length:</span>
-            <select id="image-time">
-              <option value="30">30s</option>
-              <option value="60">1m</option>
-              <option value="120">2m</option>
-              <option value="180">3m</option>
-              <option value="300">5m</option>
-              <option value="600">10m</option>
-            </select>
-          </label>
+          <div class="dropdown line-dropdown">
+            <button class="dropdown-button line-field" type="button" aria-haspopup="listbox" aria-expanded="false">
+              <span>Round length:</span>
+              <span class="dropdown-value">30s</span>
+              <span class="chevron" aria-hidden="true"></span>
+            </button>
+            <ul class="dropdown-menu" role="listbox" aria-label="Round length">
+              <li role="none"><button class="dropdown-option" type="button" role="option" data-value="30" aria-selected="true">30s</button></li>
+              <li role="none"><button class="dropdown-option" type="button" role="option" data-value="60">1m</button></li>
+              <li role="none"><button class="dropdown-option" type="button" role="option" data-value="120">2m</button></li>
+              <li role="none"><button class="dropdown-option" type="button" role="option" data-value="180">3m</button></li>
+              <li role="none"><button class="dropdown-option" type="button" role="option" data-value="300">5m</button></li>
+              <li role="none"><button class="dropdown-option" type="button" role="option" data-value="600">10m</button></li>
+            </ul>
+            <input type="hidden" id="image-time" value="30">
+          </div>
         </div>
 
-        <button id="btn" class="start">Start session</button>
+        <button id="btn" class="start" type="button"><span class="start-label">Start session</span></button>
       </div>
     </section>
 
@@ -422,6 +535,7 @@
     </section>
   </main>
 
+  <script type="module" src="dropdowns.js"></script>
   <script type="module" src="script.js"></script>
 </body>
 </html>
