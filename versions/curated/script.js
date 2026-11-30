@@ -44,6 +44,13 @@ const endBtn      = document.getElementById('end');
 const backBtn     = document.getElementById('back');
 const forwardBtn  = document.getElementById('forward');
 
+// Image filter checkboxes → class applied to the image container.
+const IMAGE_FILTERS = {
+  'filter-bw':        'filter-bw',
+  'filter-greyscale': 'filter-greyscale',
+  'filter-grid':      'filter-grid',
+};
+
 const MAX_REROLLS = 3;
 
 // Current session state, or null when on the initial screen.
@@ -54,6 +61,12 @@ btn.addEventListener('click', () => setTimeout(startSession, 250));
 rerollBtn.addEventListener('click', reroll);
 pauseBtn.addEventListener('click', togglePause);
 endBtn.addEventListener('click', endSession);
+
+// Home title returns to the setup screen, ending any session in progress.
+document.getElementById('home').addEventListener('click', () => {
+  if (session) endSession();
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+});
 backBtn.addEventListener('click', () => skipTo(session.index - 1));
 forwardBtn.addEventListener('click', () => skipTo(session.index + 1));
 
@@ -74,9 +87,14 @@ function startSession() {
     history:     [],   // image shown in each round, so skipping back can revisit it
   };
 
+  for (const [id, className] of Object.entries(IMAGE_FILTERS)) {
+    container.classList.toggle(className, document.getElementById(id).checked);
+  }
+
   setupEl.hidden = true;
   sessionEl.hidden = false;
   pauseBtn.textContent = 'Pause';
+  pauseBtn.setAttribute('aria-pressed', 'false');
 
   showImage();
 }
@@ -113,6 +131,7 @@ function skipTo(index) {
 function togglePause() {
   session.paused = !session.paused;
   pauseBtn.textContent = session.paused ? 'Play' : 'Pause';
+  pauseBtn.setAttribute('aria-pressed', String(session.paused));
 }
 
 function reroll() {
@@ -502,12 +521,7 @@ async function fetchRandomTitle(signal) {
   let candidates;
 
   if (custom) {
-    // Custom categories return quality images from that category tree.
-    source = `quality in Category:${custom}`;
-    candidates = await searchRandomTitles(
-      `incategory:"Quality images" deepcat:"${custom.replace(/"/g, '')}"`,
-      signal
-    );
+    ({ source, candidates } = await customCategoryTitles(custom, signal));
   } else if (filter === 'potd') {
     candidates = await randomPotdTitles(signal);
   } else if (filter === 'fpc') {
@@ -535,6 +549,87 @@ async function fetchRandomTitle(signal) {
     activeBanKeywords: [],
     walkTrace: [],
   };
+}
+
+// ─── Custom categories ────────────────────────────────────────────────────
+
+// Strategies for a typed category, best first. Quality images are preferred,
+// but many categories have none, and deepcat times out on very large trees
+// (e.g. CommonsRoot), so fall back to wider searches and then a random walk.
+const CUSTOM_STRATEGIES = [
+  { label: 'quality images in tree', query: c => `incategory:"Quality images" deepcat:"${c}"` },
+  { label: 'any file in tree',       query: c => `deepcat:"${c}"` },
+  { label: 'files in category',      query: c => `incategory:"${c}"` },
+  { label: 'random walk',            walk: true },
+];
+
+// Max category pages the random walk fetches before giving up.
+const MAX_WALK_FETCHES = 25;
+
+// Remembers which strategy worked for a category, so later rounds
+// skip straight to it instead of repeating searches that came back empty.
+const customStrategyCache = new Map();
+
+async function customCategoryTitles(custom, signal) {
+  const name  = custom.replace(/"/g, '');
+  const start = customStrategyCache.get(name) ?? 0;
+
+  for (let i = start; i < CUSTOM_STRATEGIES.length; i++) {
+    const strategy = CUSTOM_STRATEGIES[i];
+    const candidates = strategy.walk
+      ? await walkCategoryForFiles(`Category:${name}`, signal)
+      : await searchRandomTitles(strategy.query(name), signal);
+
+    const fresh = candidates.filter(t => !shownTitles.has(t));
+    debugLog('CUSTOM STRATEGY', { category: name, strategy: strategy.label, found: candidates.length, fresh: fresh.length });
+
+    // Once the searches have all come up empty, go straight to walking next time.
+    if (fresh.length || strategy.walk) customStrategyCache.set(name, i);
+    if (fresh.length) {
+      return { source: `${strategy.label}: Category:${name}`, candidates };
+    }
+  }
+
+  throw new Error(`No images found in Category:${name}. Check the spelling.`);
+}
+
+// Descends random subcategories until it reaches one that holds unseen
+// files, then returns those file titles. Dead ends (categories with no
+// files and no subcategories, e.g. gallery-page categories) are skipped
+// by backing up and trying a different subcategory.
+async function walkCategoryForFiles(categoryTitle, signal) {
+  // Each stack entry is a category plus the subcategories not yet tried.
+  const stack   = [];
+  const visited = new Set([categoryTitle]);
+  let current   = categoryTitle;
+
+  for (let fetches = 0; fetches < MAX_WALK_FETCHES; fetches++) {
+    const members = await fetchCategoryMembers(current, signal);
+    const files   = members
+      .filter(m => m.type === 'file' && !shownTitles.has(m.title))
+      .map(m => m.title);
+    const subcats = members
+      .filter(m => m.type === 'subcat' && !visited.has(m.title) && !isItemBanned(m.title, []))
+      .map(m => m.title);
+
+    debugLog('WALK', { category: current, files: files.length, subcats: subcats.length });
+
+    // Prefer stopping at files, but keep going sometimes so huge trees
+    // don't always yield the same shallow category.
+    if (files.length && (!subcats.length || Math.random() < 0.5)) return files;
+
+    stack.push({ category: current, untried: subcats });
+
+    // Back up past any categories whose subcategories are all used up.
+    while (stack.length && !stack[stack.length - 1].untried.length) stack.pop();
+    if (!stack.length) return [];
+
+    const { untried } = stack[stack.length - 1];
+    current = untried.splice(Math.floor(Math.random() * untried.length), 1)[0];
+    visited.add(current);
+  }
+
+  return [];
 }
 
 // ─── API helpers ──────────────────────────────────────────────────────────
@@ -779,7 +874,12 @@ function renderImage({
     captionEl.appendChild(small);
   }
 
-  container.appendChild(img);
+  // Wrapper hugs the image so the grid overlay lines up with its edges.
+  const wrap = document.createElement('div');
+  wrap.className = 'image-wrap';
+  wrap.appendChild(img);
+
+  container.appendChild(wrap);
 }
 
 function setStatus(msg) {

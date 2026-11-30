@@ -4,6 +4,7 @@
   "description": "Application that allows a user to view randomly selected Wikipedia images for timed drawing practice",
   "main": "index.js",
   "scripts": {
+    "start": "npx -y http-server -p 8080 -c-1",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "repository": {
