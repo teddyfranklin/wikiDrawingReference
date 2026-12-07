@@ -71,9 +71,8 @@ export function isItemBanned(text, activeBanKeywords) {
  * that may contain HTML (e.g. ImageDescription).
  */
 export function stripHtml(html) {
-  const tmp = document.createElement('div');
-  tmp.innerHTML = html;
-  return tmp.textContent || tmp.innerText || '';
+  // DOMParser builds an inert document, so markup in the metadata never runs.
+  return new DOMParser().parseFromString(html, 'text/html').body.textContent || '';
 }
 
 /**

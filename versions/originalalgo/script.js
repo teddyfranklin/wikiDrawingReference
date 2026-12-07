@@ -153,9 +153,8 @@ async function fetchImageInfo(title) {
 function renderImage({ src, pageUrl, title, description, author, license }, rawTitle) {
   // Strip any HTML tags from metadata fields returned by the API
   const clean = html => {
-    const tmp = document.createElement('div');
-    tmp.innerHTML = html;
-    return tmp.textContent || tmp.innerText || '';
+    // DOMParser builds an inert document, so markup in the metadata never runs.
+    return new DOMParser().parseFromString(html, 'text/html').body.textContent || '';
   };
 
   const img = document.createElement('img');      // creates element from image url source
